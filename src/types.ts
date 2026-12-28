@@ -40,6 +40,7 @@ export interface Unit {
 }
 
 export interface PatternHit {
+  level: Level;
   name: string;
   check: string;
   line: number;
@@ -79,6 +80,8 @@ export interface Report {
   head: string;
   /** Whether the target branch has a map. */
   hasMap: boolean;
+  /** The target branch's current map couldn't be read. This is the one from where the change started. */
+  oldMap?: boolean;
   units: Unit[];
   /** The target branch's map, then the change's own if it differs. */
   views: [View] | [View, View];

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { runGitHub } from '../src/github.ts';
@@ -26,7 +26,7 @@ function change() {
   work.run('remote', 'add', 'origin', `file://${origin.dir}`);
   work.run('fetch', '-q', '--depth=1', 'origin', head);
   work.run('checkout', '-q', head);
-  return { work, base, first, head };
+  return { origin, work, base, first, head };
 }
 
 test('names from the change cannot break the page, the comment or the terminal', async () => {
@@ -158,4 +158,82 @@ test('github: updates its own comment, also with a personal token', async () => 
   writeFileSync(event, JSON.stringify({ pull_request: { number: 4, html_url: 'https://github.com/o/r/pull/4', user: { login: 'x', type: 'User' }, base: { sha: c.base }, head: { sha: c.head } } }));
   await runGitHub({ git: c.work.git, env: { GITHUB_REPOSITORY: 'o/r', GITHUB_EVENT_PATH: event, GITHUB_API_URL: server.url, GITHUB_TOKEN: 't' }, log: () => {} });
   assert.deepEqual(server.calls.filter((x) => x.method !== 'GET').map((x) => `${x.method} ${x.path}`), ['PATCH /repos/o/r/issues/comments/2']);
+});
+
+test('gitlab: a pipeline in a fork uses the map of the target project', async () => {
+  const c = change();
+  c.origin.run('checkout', '-q', 'main');
+  c.origin.commit({ '.focus.json': JSON.stringify({ areas: [{ name: 'docs', check: 'c', level: 'critical', code: ['b.md'] }] }) });
+  symlinkSync(c.origin.dir, `${c.origin.dir}.git`);
+  // In a fork, origin has an old copy of the target branch.
+  const run = async (project: string) => {
+    const logs: string[] = [];
+    const env = { ...gitlabEnv(c, 'http://127.0.0.1:1'), CI_PROJECT_ID: '2', CI_MERGE_REQUEST_PROJECT_URL: project, FOCUS_TOKEN: '' };
+    assert.equal(await runGitLab({ git: c.work.git, env, log: (s) => logs.push(s) }), 0);
+    return logs.join('\n');
+  };
+  try {
+    const good = await run(`file://${c.origin.dir}`);
+    assert.match(good, /docs/);
+    assert.doesNotMatch(good, /couldn't be read/);
+  } finally {
+    unlinkSync(`${c.origin.dir}.git`);
+  }
+  const bad = await run(`file://${c.origin.dir}/nope`);
+  assert.match(bad, /gate/);
+  assert.match(bad, /current map of the target branch couldn't be read/);
+});
+
+test('a review of the current version is a baseline too', async () => {
+  const c = change();
+  const server = await api((method, path) =>
+    path.includes('/compare/') ? { merge_base_commit: { sha: c.base } } : path.endsWith('/reviews') ? [{ user: { login: 'ann', type: 'User' }, commit_id: c.head, state: 'APPROVED' }] : path.endsWith('/comments') ? (method === 'GET' ? [] : {}) : undefined);
+  const event = join(c.work.dir, '.git', 'event.json');
+  writeFileSync(event, JSON.stringify({ pull_request: { number: 4, html_url: 'https://github.com/o/r/pull/4', user: { login: 'me', type: 'User' }, base: { sha: c.base }, head: { sha: c.head } } }));
+  await runGitHub({ git: c.work.git, env: { GITHUB_REPOSITORY: 'o/r', GITHUB_EVENT_PATH: event, GITHUB_API_URL: server.url, GITHUB_TOKEN: 't' }, log: () => {} });
+  assert.match(server.calls.find((x) => x.method === 'POST')!.body!.body as string, /Since `ann` reviewed `\w{8}`: nothing new/);
+
+  const gl = await api((method, path) => (path.endsWith('/user') ? { id: 9, username: 'bot' } : path.endsWith('/notes') ? (method === 'GET' ? [{ id: 5, body: 'approved this merge request', system: true, type: null, created_at: '2026-01-04T00:00:00Z', author: { id: 2, username: 'ann' } }] : {}) : path.endsWith('/versions') ? [{ head_commit_sha: c.head, base_commit_sha: c.base, created_at: '2026-01-03T00:00:00Z' }] : { author: { id: 1, username: 'author' } }));
+  assert.equal(await runGitLab({ git: c.work.git, env: gitlabEnv(c, gl.url), log: () => {} }), 0);
+  assert.match(gl.calls.find((x) => x.method === 'POST')!.body!.body as string, /Since `ann` reviewed `\w{8}`: nothing new/);
+});
+
+test("the comment for the change's own map doesn't claim to use the target branch's", async () => {
+  const r = await review({ 'a.go': before['a.go'] }, { '.focus.json': MAP, 'a.go': after['a.go'] });
+  assert.match(toMarkdown(r, r.views[0]), /has no `\.focus\.json` yet[\s\S]*use the target branch's map/);
+  assert.doesNotMatch(toMarkdown(r, r.views[1]!), /has no `\.focus\.json` yet|use the target branch's map/);
+});
+
+test('parentheses in a path do not end its link', async () => {
+  const r = await review({ '.focus.json': MAP.replace('a.go', '**') }, { 'fix).go': 'package a\n' });
+  r.blob = { base: 'https://x/b/', head: 'https://x/h/', style: 'github' };
+  assert.ok(toMarkdown(r, r.views[0]).includes('(https://x/h/fix%29.go#L1)'));
+});
+
+test('github: file names cannot give the runner commands, and a failed comment does not fail the job', async () => {
+  const c = change();
+  c.work.run('checkout', '-q', '-b', 'evil');
+  const head = c.work.commit({ '::error::pwned': 'x\n' });
+  const server = await api((method, path) => (path.includes('/compare/') ? { merge_base_commit: { sha: c.base } } : path.endsWith('/reviews') ? [] : path.endsWith('/comments') && method === 'GET' ? [] : 502));
+  const event = join(c.work.dir, '.git', 'event.json');
+  writeFileSync(event, JSON.stringify({ pull_request: { number: 4, html_url: 'https://github.com/o/r/pull/4', user: { login: 'x', type: 'User' }, base: { sha: c.base }, head: { sha: head } } }));
+  const logs: string[] = [];
+  assert.equal(await runGitHub({ git: c.work.git, env: { GITHUB_REPOSITORY: 'o/r', GITHUB_EVENT_PATH: event, GITHUB_API_URL: server.url, GITHUB_TOKEN: 't' }, log: (s) => logs.push(s) }), 0);
+  const lines = logs.join('\n').split('\n').map((l) => l.trim());
+  const stop = lines.findIndex((l) => l.startsWith('::stop-commands::'));
+  const end = lines.indexOf(`::${lines[stop]!.slice('::stop-commands::'.length)}::`);
+  const evil = lines.findIndex((l) => l.startsWith('::error::pwned'));
+  assert.ok(stop >= 0 && stop < evil && evil < end);
+  assert.ok(lines[stop]!.length > 40);
+  assert.ok(lines.slice(end).some((l) => l.startsWith('::warning::') && l.includes('502')));
+});
+
+test('a pattern hit in an area is named with its check, and only raises its own unit', async () => {
+  const m = JSON.stringify({ areas: [{ name: 'ui', check: 'looks ok', level: 'medium', code: ['a.go'] }], patterns: [{ name: 'Raw SQL', check: 'no injection', level: 'critical', match: 'query' }, { name: 'Todo', check: 'finish it', match: 'todo' }] });
+  const go = (a: string, b: string) => `package a\n\nfunc x() {\n\t${a}\n}\n\nfunc y() {\n\t${b}\n}\n`;
+  const r = await review({ '.focus.json': m, 'a.go': go('a()', 'b()') }, { 'a.go': go('query()', 'todo()') });
+  const md = toMarkdown(r, r.views[0]);
+  assert.match(md, /\*\*Raw SQL\*\* \(critical\): no injection.*\n {2}- `x`.*also in ui: looks ok\n- \[ \] \*\*ui\*\* \(medium\): looks ok.*\n {2}- `y`.*also in Todo: finish it/);
+  const text = toText(r, r.views[0], false);
+  assert.match(text, /CRITICAL {2}Raw SQL: no injection\n.*x.*also in ui: looks ok\n\nMEDIUM {2}ui: looks ok\n.*y.*also in Todo: finish it/);
 });

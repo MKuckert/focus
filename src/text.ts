@@ -1,4 +1,4 @@
-import { counts, facts, lines, mapDifference, mapNotes, plural, size, summarize, title } from './summary.ts';
+import { also, counts, facts, lines, mapDifference, mapNotes, plural, size, summarize, title } from './summary.ts';
 import type { Report, View } from './types.ts';
 
 const firstLine = (u: Report['units'][number]) => {
@@ -24,7 +24,7 @@ export function toText(r: Report, v: View, color: boolean): string {
     for (const i of g.units) {
       const u = r.units[i]!;
       const seen = u.seen ? ' (seen)' : '';
-      out.push(`  ${clean(`${u.path}${firstLine(u) ? `:${firstLine(u)}` : ''}`)}  ${paint('1', clean(title(u)))}  ${counts(u)}  ${paint('2', clean(facts(u)) + seen)}`.trimEnd());
+      out.push(`  ${clean(`${u.path}${firstLine(u) ? `:${firstLine(u)}` : ''}`)}  ${paint('1', clean(title(u)))}  ${counts(u)}  ${paint('2', clean([facts(u), ...also(v, i, g)].filter(Boolean).join(', ')) + seen)}`.trimEnd());
     }
   }
   const files = (list: number[]) => {

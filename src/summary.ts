@@ -15,7 +15,7 @@ export interface Summary {
   safe: number[];
 }
 
-/** Sorts units under the most serious area they belong to, in the map's order. */
+/** Sorts units under the most serious area or pattern they belong to, in the map's order. Areas go first. */
 export function summarize(r: Report, v: View): Summary {
   const groups = new Map<string, Group & { order: number }>();
   const skim: number[] = [];
@@ -24,15 +24,22 @@ export function summarize(r: Report, v: View): Summary {
     if (!isClose(rating.level)) return void (rating.level === 'safe' ? safe : skim).push(i);
     const areas = [...rating.areas].sort((a, b) => LEVELS.indexOf(v.areas[a]!.level) - LEVELS.indexOf(v.areas[b]!.level) || a - b);
     const area = areas[0] === undefined ? undefined : v.areas[areas[0]]!;
-    const hit = rating.hits[0];
-    const key = area ? `a${areas[0]}` : `p${hit!.name}`;
-    const g = groups.get(key) ?? { name: area?.name ?? hit!.name, checks: [area?.check ?? hit!.check].filter(Boolean), level: area?.level ?? rating.level, units: [], order: areas[0] ?? 1e6 };
+    const isArea = area?.level === rating.level;
+    const { name, check } = isArea ? area : rating.hits.find((h) => h.level === rating.level)!;
+    const key = isArea ? `a${areas[0]}` : `p${rating.level}${name}`;
+    const g = groups.get(key) ?? { name, checks: [check].filter(Boolean), level: rating.level, units: [], order: isArea ? areas[0]! : 1e6 };
     g.units.push(i);
-    if (LEVELS.indexOf(rating.level) < LEVELS.indexOf(g.level)) g.level = rating.level;
     groups.set(key, g);
   });
   const close = [...groups.values()].sort((a, b) => LEVELS.indexOf(a.level) - LEVELS.indexOf(b.level) || a.order - b.order);
   return { close: close.map(({ order: _, ...g }) => g), skim, safe };
+}
+
+/** What else to check in a unit, besides what its group says. */
+export function also(v: View, i: number, g: Group): string[] {
+  const { areas, hits } = v.ratings[i]!;
+  const others = [...areas.map((a) => v.areas[a]!), ...hits].filter((x) => x.name !== g.name);
+  return [...new Set(others.map((x) => `also in ${x.name}${x.check ? `: ${x.check}` : ''}`))];
 }
 
 export const size = (u: Unit) => u.added + u.removed;
@@ -58,6 +65,7 @@ export function facts(u: Unit): string {
 export function mapNotes(r: Report): string[] {
   const v = r.views[1] ?? r.views[0];
   const out = r.views.flatMap((x) => x.errors.map((e) => `Error in the ${x.id === 'head' ? 'new map' : "target branch's map"}: ${e}`));
+  if (r.oldMap) out.unshift('The current map of the target branch couldn\'t be read. The ratings use the one from where this change started.');
   const moves = new Map<string, { from: string; to: string; names: string[] }>();
   v.ratings.forEach((x, i) => {
     if (!x.behind) return;
@@ -86,13 +94,16 @@ export function mapDifference(r: Report): { up: number[]; down: number[] } | und
   return { up: all.filter((i) => rank(b, i) < rank(a, i)), down: all.filter((i) => rank(b, i) > rank(a, i)) };
 }
 
+/** Also escapes what would end a Markdown link. */
+export const encodePart = (s: string) => encodeURIComponent(s).replace(/[()]/g, (c) => (c === '(' ? '%28' : '%29'));
+
 /** Link to the unit's lines in the repository. */
 export function link(r: Report, u: Unit): string | undefined {
   if (!r.blob) return undefined;
   const gone = u.status === 'deleted';
   const at = gone ? 1 : 2;
   const nos = u.lines.map((l) => l[at]).filter(Boolean);
-  const path = (gone ? (u.oldPath ?? u.path) : u.path).split('/').map(encodeURIComponent).join('/');
+  const path = (gone ? (u.oldPath ?? u.path) : u.path).split('/').map(encodePart).join('/');
   const changed = u.lines.filter((l) => l[0] !== ' ').map((l) => l[at]).filter(Boolean);
   // A symbol links to all of it. The rest of a file is scattered, so it links to its first change.
   const from = u.kind === 'file' ? changed[0] : nos[0];

@@ -12,6 +12,8 @@ export interface Input {
   head: string;
   /** Commit whose map applies by default. Usually the tip of the target branch. */
   mapFrom: string;
+  /** The target branch's current map couldn't be read, so mapFrom is only the next best. */
+  oldMap?: boolean;
   label: string;
   /** Both ends of the change when someone last reviewed it. */
   since?: { who?: string; base: string; head: string };
@@ -62,7 +64,7 @@ export async function analyze(input: Input): Promise<Report> {
   const line = (d: Draft) => (d.unit.kind === 'file' ? 0 : (d.unit.lines[0]?.[2] || d.unit.lines[0]?.[1] || 0));
   drafts.sort((a, b) => (a.unit.path < b.unit.path ? -1 : a.unit.path > b.unit.path ? 1 : line(a) - line(b))).forEach(emit);
 
-  const report: Report = { label: input.label, base, head, hasMap: baseText !== undefined, units, views: views as [View] };
+  const report: Report = { label: input.label, base, head, hasMap: baseText !== undefined, ...(input.oldMap ? { oldMap: true } : {}), units, views: views as [View] };
   if (input.since) {
     const { who, base: b, head: h } = input.since;
     const seen = new Set(flatten(await toDrafts(git.changes(b, h))).flatMap((d) => [d.unit.id, merged(d).id]));
@@ -74,16 +76,21 @@ export async function analyze(input: Input): Promise<Report> {
 
 const flatten = (drafts: Draft[]): Draft[] => drafts.flatMap((d) => [d, ...flatten(d.children)]);
 
-/** Drops unchanged symbols of renamed files, unless a map marks them beyond what it says about the file. */
+/** Drops symbols that only came along with their file or class, unless a map marks them beyond what it says about that. */
 function dropQuiet(drafts: Draft[], ratings: Map<Draft, Rating[]>): Draft[] {
   const files = new Map(drafts.filter((d) => d.unit.kind === 'file').map((d) => [d.unit.path, ratings.get(d)!]));
+  const covered = (d: Draft, by: Rating[] | undefined) => ratings.get(d)!.every((r, i) => r.areas.every((a) => by?.[i]!.areas.includes(a)));
   const visit = (list: Draft[]): Draft[] =>
     list.flatMap((d) => {
       const children = visit(d.children);
-      const told = files.get(d.unit.path);
-      if (d.quiet && ratings.get(d)!.every((r, i) => r.areas.every((a) => told?.[i]!.areas.includes(a)))) return children;
+      if (d.quiet && covered(d, files.get(d.unit.path))) return children;
       if (children.length !== d.children.length) d.complete = false;
       d.children = children;
+      // Shown as one, the class needs all its members. Otherwise it speaks for the unchanged ones.
+      if (!canMerge(d, ratings)) {
+        d.children = children.filter((c) => !c.quiet || c.children.length || !covered(c, ratings.get(d)));
+        if (d.children.length !== children.length) d.complete = false;
+      }
       return [d];
     });
   return visit(drafts);
@@ -139,14 +146,14 @@ function newFiles(map: FocusMap, added: string[], paths: string[]): string[] {
 /** Map entries that select nothing at a commit. A rename has to update the map. */
 export async function deadEntries(git: Git, rev: string, map: FocusMap, paths = git.paths(rev)): Promise<View['dead']> {
   const symbols = new Map<string, Promise<string[] | undefined>>();
-  // undefined: can't be parsed, so nothing is known about its symbols.
+  // undefined: can't be parsed completely, so any symbol may be in there.
   const names = (path: string) => {
     let s = symbols.get(path);
     if (!s) {
       s = (async () => {
         const parsed = await parseSource(path, git.file(rev, path) ?? '');
         const all = (list: Sym[]): string[] => list.flatMap((x) => [...x.names, ...all(x.children)]);
-        return parsed ? all(parsed.symbols) : isSource(path) ? undefined : [];
+        return parsed && !parsed.broken.length ? all(parsed.symbols) : isSource(path) ? undefined : [];
       })();
       symbols.set(path, s);
     }

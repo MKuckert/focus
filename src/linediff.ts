@@ -3,6 +3,10 @@ import type { DiffLine } from './types.ts';
 export interface Line {
   no: number;
   text: string;
+  /** Begins inside a string, so it says something even if it is blank. */
+  inString?: boolean;
+  /** Its indentation is content. */
+  exact?: boolean;
 }
 
 /** Give up on a minimal diff after this many edits, and show a full replacement instead. */

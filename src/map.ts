@@ -56,7 +56,7 @@ export function parseMap(text: string | undefined): FocusMap {
   let raw: unknown = {};
   if (text !== undefined) {
     try {
-      raw = JSON.parse(text);
+      raw = JSON.parse(text.replace(/^\uFEFF/, ''));
     } catch (err) {
       errors.push(`Not valid JSON: ${(err as Error).message}`);
     }
@@ -113,8 +113,8 @@ export function parseMap(text: string | undefined): FocusMap {
         if (!path || (hash >= 0 && !symbol)) throw new Error(`"${e}" must look like path or path#Symbol`);
         const match = glob(path);
         // Tests aren't part of an area unless an entry spells them out.
-        const tested = !skipTests || isTest(path);
-        return [{ text: e, exclude, path: (p: string) => match(p) && (tested || !isTest(p)), inlineTests: !skipTests || !!symbol, ...(symbol ? { symbol: symbolGlob(symbol) } : {}) }];
+        const tested = !skipTests || exclude || isTest(path);
+        return [{ text: e, exclude, path: (p: string) => match(p) && (tested || !isTest(p)), inlineTests: !skipTests || exclude || !!symbol, ...(symbol ? { symbol: symbolGlob(symbol) } : {}) }];
       } catch (err) {
         errors.push(`${where}: ${(err as Error).message}`);
         return [];
@@ -201,7 +201,7 @@ export function rate(map: FocusMap, diff: DiffLine[], before: Side | undefined, 
     if (!sides.some((s) => selectsAny(p.code, s))) continue;
     const line = diff.find((l) => l[0] === p.on && p.match.test(l[3]));
     if (!line) continue;
-    hits.push({ name: p.name, check: p.check, line: line[2] || line[1] });
+    hits.push({ level: p.level, name: p.name, check: p.check, line: line[2] || line[1] });
     levels.push(p.level);
   }
   const rating: Rating = { level: LEVELS.find((l) => levels.includes(l)) ?? 'skim', areas, hits };

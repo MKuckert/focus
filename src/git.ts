@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isAscii, isUtf8 } from 'node:buffer';
 
 export interface ChangedFile {
   status: 'added' | 'deleted' | 'changed';
@@ -17,7 +18,20 @@ export interface ChangedFile {
   /** Not text. The text of that side is empty then. */
   oldBinary: boolean;
   newBinary: boolean;
+  /** One side is UTF-8 and the other isn't. */
+  recoded: boolean;
+  /** The line endings changed, on all lines or on some. */
+  newEndings: boolean;
 }
+
+function endings(s: string): string {
+  const all = s.split('\n').length - 1;
+  const crlf = s.split('\r\n').length - 1;
+  return !all ? '' : !crlf ? 'LF' : crlf === all ? 'CRLF' : 'mixed';
+}
+
+/** Text that isn't UTF-8 is read byte by byte, so different bytes never look the same. */
+const decode = (b: Buffer) => (isUtf8(b) ? b.toString('utf8') : new TextDecoder('windows-1252').decode(b));
 
 const SUBMODULE = '160000';
 const NO_OBJECT = /^0+$/;
@@ -35,7 +49,7 @@ export class Git {
 
   private bytes(args: string[], opts: { input?: string; env?: NodeJS.ProcessEnv } = {}): Buffer {
     try {
-      return execFileSync('git', args, { cwd: this.cwd, maxBuffer: 2 ** 30, input: opts.input ?? '', env: opts.env ?? process.env, stdio: ['pipe', 'pipe', 'pipe'] });
+      return execFileSync('git', args, { cwd: this.cwd, maxBuffer: 2 ** 30, input: opts.input ?? '', env: { ...(opts.env ?? process.env), GIT_TERMINAL_PROMPT: '0' }, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (err) {
       const e = err as { stderr?: Buffer; message: string };
       throw new Error(`git ${args[0]} failed: ${e.stderr?.toString().trim() || e.message}`);
@@ -66,10 +80,10 @@ export class Git {
     if (!has()) throw new Error(`Commit ${sha} is not available. Try a full checkout (depth 0).`);
   }
 
-  /** The newest commit of a branch on origin. */
-  tip(branch: string): string | undefined {
+  /** The newest commit of a branch. */
+  tip(branch: string, remote = 'origin'): string | undefined {
     const depth = this.try(['rev-parse', '--is-shallow-repository']) === 'true' ? ['--depth=1'] : [];
-    if (this.try(['fetch', '--quiet', '--no-tags', ...depth, 'origin', `refs/heads/${branch}`]) === undefined) return undefined;
+    if (this.try(['fetch', '--quiet', '--no-tags', ...depth, remote, `refs/heads/${branch}`]) === undefined) return undefined;
     return this.try(['rev-parse', 'FETCH_HEAD']);
   }
 
@@ -110,7 +124,7 @@ export class Git {
       const [oldMode, newMode, oldId, newId, letter] = fields[i++]!.slice(1).split(' ') as [string, string, string, string, string];
       const oldPath = fields[i++]!;
       const newPath = /^[RC]/.test(letter) ? fields[i++]! : oldPath;
-      files.push({ status: letter[0] === 'A' ? 'added' : letter[0] === 'D' ? 'deleted' : 'changed', oldPath, newPath, oldMode, newMode, oldId, newId, oldText: '', newText: '', oldBinary: false, newBinary: false });
+      files.push({ status: letter[0] === 'A' ? 'added' : letter[0] === 'D' ? 'deleted' : 'changed', oldPath, newPath, oldMode, newMode, oldId, newId, oldText: '', newText: '', oldBinary: false, newBinary: false, recoded: false, newEndings: false });
     }
     const blobs = this.blobs(files.flatMap((f) => [f.oldMode === SUBMODULE ? '' : f.oldId, f.newMode === SUBMODULE ? '' : f.newId]));
     return files.map((f) => {
@@ -118,7 +132,11 @@ export class Git {
       const a = side(f.oldId, f.oldMode);
       const b = side(f.newId, f.newMode);
       const [oldBinary, newBinary] = [a, b].map((x) => x.subarray(0, 8000).includes(0)) as [boolean, boolean];
-      return { ...f, oldBinary, newBinary, oldText: oldBinary ? '' : a.toString('utf8'), newText: newBinary ? '' : b.toString('utf8') };
+      const recoded = !oldBinary && !newBinary && !isAscii(a) && !isAscii(b) && isUtf8(a) !== isUtf8(b);
+      const oldText = oldBinary ? '' : decode(a);
+      const newText = newBinary ? '' : decode(b);
+      const [x, y] = [endings(oldText), endings(newText)];
+      return { ...f, oldBinary, newBinary, recoded, newEndings: !!x && !!y && x !== y, oldText, newText };
     });
   }
 

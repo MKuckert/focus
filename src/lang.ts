@@ -17,6 +17,8 @@ export interface Parsed {
   symbols: Sym[];
   /** Line ranges the grammar didn't understand. */
   broken: [number, number][];
+  /** Lines that begin inside a string. Blank ones are content there. `exact`: so is their indentation. */
+  strings: { from: number; to: number; exact: boolean }[];
 }
 
 interface Lang {
@@ -34,8 +36,8 @@ interface Lang {
 
 const text = (n: Node | null | undefined) => n?.text.replace(/\s+/g, ' ').trim() ?? '';
 const named = (n: Node, type: string) => n.namedChildren.filter((c) => c.type === type);
-/** `*Map[K]` and `Map<K>` are both `Map`. */
-const bareType = (s: string) => s.replace(/[<[].*$/s, '').replace(/^[*&\s]+/, '').trim();
+/** `*Map[K]`, `Map<K>` and `&'a mut Map<K>` are all `Map`. */
+const bareType = (s: string) => s.replace(/[<[].*$/s, '').replace(/^(?:[*&\s]|'\w+\s|(?:mut|const|dyn)\s)+/, '').trim();
 
 const TS_FUNCTIONS = ['arrow_function', 'function_expression', 'generator_function'];
 const testCall = (n: Node): string | undefined => {
@@ -101,7 +103,7 @@ const LANGS: Record<string, Lang> = {
       }
       if (n.type === 'function_declaration') return [name];
       // A block is one unit: a line added to an iota block changes its neighbours.
-      return n.descendantsOfType(['type_spec', 'type_alias', 'const_spec', 'var_spec']).flatMap((s) => (s ? s.childrenForFieldName('name').map((c) => text(c)) : [])).filter((s) => s && s !== ',');
+      return n.namedChildren.flatMap((c) => (c.type === 'var_spec_list' ? c.namedChildren : [c])).flatMap((s) => s.childrenForFieldName('name').map((c) => text(c))).filter((s) => s && s !== ',');
     },
   },
   java: {
@@ -225,7 +227,7 @@ export async function parseSource(path: string, source: string): Promise<Parsed 
   try {
     const symbols: Sym[] = [];
     collect(lang, tree.rootNode, '', symbols);
-    return { symbols: untangle(symbols), broken: broken(tree.rootNode) };
+    return { symbols: untangle(symbols), broken: broken(tree.rootNode), strings: strings(tree.rootNode) };
   } finally {
     tree.delete();
     parser.delete();
@@ -292,6 +294,16 @@ function untangle(symbols: Sym[]): Sym[] {
     out.push(s);
   }
   return out;
+}
+
+const STRINGS = ['template_string', 'string_literal', 'raw_string_literal', 'verbatim_string_literal', 'interpolated_string_expression'];
+
+function strings(root: Node): Parsed['strings'] {
+  return root.descendantsOfType(STRINGS).flatMap((n) => {
+    if (!n || n.endPosition.row === n.startPosition.row) return [];
+    // Java text blocks and C# raw strings drop the indentation all their lines share.
+    return [{ from: firstLine(n) + 1, to: n.endPosition.row + 1, exact: !/^\$*"""/.test(n.text) }];
+  });
 }
 
 function broken(root: Node): [number, number][] {

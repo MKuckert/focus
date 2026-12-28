@@ -1,8 +1,9 @@
 /** GitHub pull request workflow: one comment, and the report for the action to upload. Informs, never blocks. */
+import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { analyze, type Input } from './analyze.ts';
-import { Api, ApiError, message, required, type CiInput } from './api.ts';
+import { Api, message, required, type CiInput } from './api.ts';
 import { toHtml } from './html.ts';
 import { MARKER, toMarkdown } from './markdown.ts';
 import { toText } from './text.ts';
@@ -45,7 +46,7 @@ export async function runGitHub({ git, env, log, html }: CiInput): Promise<numbe
   let since: Input['since'];
   try {
     const last = lastReview(await api.all<Review>(`/repos/${repo}/pulls/${pr.number}/reviews`), pr.user.login);
-    if (last && last.head !== head) {
+    if (last) {
       const from = await fork(last.head);
       git.need(from);
       git.need(last.head);
@@ -69,7 +70,11 @@ export async function runGitHub({ git, env, log, html }: CiInput): Promise<numbe
     return 0;
   }
 
+  // The runner obeys lines that start with "::", and a file name can.
+  const stop = randomUUID();
+  log(`::stop-commands::${stop}`);
   log(toText(report, report.views[0], true));
+  log(`::${stop}::`);
   const options = env.FOCUS_REPORT_URL ? { reportUrl: env.FOCUS_REPORT_URL } : {};
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, toMarkdown(report, report.views[0], options));
   try {
@@ -82,9 +87,8 @@ export async function runGitHub({ git, env, log, html }: CiInput): Promise<numbe
     else await api.call('POST', `/repos/${repo}/issues/${pr.number}/comments`, { body });
     log(old ? 'Comment updated.' : 'Comment posted.');
   } catch (err) {
-    // Pull requests from forks get a read-only token. The report is in the job summary then.
-    if (!(err instanceof ApiError && err.status === 403)) throw err;
-    log(`::warning::No comment, because the token may not write. ${message(err).replace(/[\r\n%]/g, ' ')}`);
+    // For example, pull requests from forks get a read-only token. The report is in the job summary then.
+    log(`::warning::The comment couldn't be posted. ${message(err).replace(/[\r\n%]/g, ' ')}`);
   }
   return 0;
 }

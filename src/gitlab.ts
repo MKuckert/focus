@@ -5,6 +5,7 @@ import { analyze, type Input } from './analyze.ts';
 import { Api, message, required, type CiInput } from './api.ts';
 import { toHtml } from './html.ts';
 import { MARKER, toMarkdown } from './markdown.ts';
+import { encodePart } from './summary.ts';
 import { toText } from './text.ts';
 
 interface User {
@@ -57,10 +58,12 @@ export async function runGitLab({ git, env, log, html }: CiInput): Promise<numbe
   // In a merged results pipeline CI_COMMIT_SHA is a temporary merge, and this is the branch's own commit.
   const head = env.CI_MERGE_REQUEST_SOURCE_BRANCH_SHA || need('CI_COMMIT_SHA');
   // In a pipeline that runs in the fork, "origin" is the fork, whose copy of the target branch proves nothing.
+  // The target project can be read from there if it is public, or if the runner's git has access.
   const inFork = !!env.CI_PROJECT_ID && env.CI_PROJECT_ID !== project;
   git.need(base);
   git.need(head);
-  const tip = inFork ? undefined : git.tip(target);
+  const url = env.CI_MERGE_REQUEST_PROJECT_URL;
+  const tip = !inFork ? git.tip(target) : url ? git.tip(target, `${url}.git`) : undefined;
 
   let trouble = false;
   const warn = (s: string) => {
@@ -85,7 +88,6 @@ export async function runGitLab({ git, env, log, html }: CiInput): Promise<numbe
     }
   } else if (inFork) log('No comment, because pipelines in a fork have no FOCUS_TOKEN.');
   else warn('No comment, because FOCUS_TOKEN is not set. If you set it, check that it isn\'t "protected": those are hidden from unprotected branches.');
-  if (since?.head === head) since = undefined;
   if (since) {
     try {
       git.need(since.base);
@@ -96,7 +98,7 @@ export async function runGitLab({ git, env, log, html }: CiInput): Promise<numbe
     }
   }
 
-  const report = await analyze({ git, base, head, mapFrom: tip ?? base, label: `${env.CI_MERGE_REQUEST_PROJECT_PATH ?? project}!${iid}`, ...(since ? { since } : {}) });
+  const report = await analyze({ git, base, head, mapFrom: tip ?? base, ...(tip ? {} : { oldMap: true }), label: `${env.CI_MERGE_REQUEST_PROJECT_PATH ?? project}!${iid}`, ...(since ? { since } : {}) });
   const source = env.CI_MERGE_REQUEST_SOURCE_PROJECT_URL || env.CI_PROJECT_URL;
   if (source) report.blob = { base: `${source}/-/blob/${base}/`, head: `${source}/-/blob/${head}/`, style: 'gitlab' };
   if (env.CI_MERGE_REQUEST_PROJECT_URL) report.url = `${env.CI_MERGE_REQUEST_PROJECT_URL}/-/merge_requests/${iid}`;
@@ -109,7 +111,7 @@ export async function runGitLab({ git, env, log, html }: CiInput): Promise<numbe
     writeFileSync(file, toHtml(report));
     const inside = relative(env.CI_PROJECT_DIR || git.cwd, file);
     // Works as soon as the job has uploaded its artifacts.
-    if (env.CI_JOB_URL && !inside.startsWith('..') && !isAbsolute(inside)) reportUrl = `${env.CI_JOB_URL}/artifacts/file/${inside.split(/[\\/]/).map(encodeURIComponent).join('/')}`;
+    if (env.CI_JOB_URL && !inside.startsWith('..') && !isAbsolute(inside)) reportUrl = `${env.CI_JOB_URL}/artifacts/file/${inside.split(/[\\/]/).map(encodePart).join('/')}`;
     log(`Report: ${reportUrl ?? file}`);
   }
 

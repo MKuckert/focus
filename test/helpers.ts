@@ -8,7 +8,7 @@ import { after } from 'node:test';
 import { analyze } from '../src/analyze.ts';
 import { Git } from '../src/git.ts';
 
-export type Files = Record<string, string | null>;
+export type Files = Record<string, string | Buffer | null>;
 
 const cleanup: (() => void)[] = [];
 after(() => cleanup.forEach((f) => f()));

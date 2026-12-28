@@ -190,3 +190,9 @@ test('broken code and unknown languages', async () => {
   assert.ok((await parseSource('a.go', 'package a\nfunc a() {\n  if {\n}\n'))!.broken.length);
   assert.equal(await parseSource('a.md', '# hi'), undefined);
 });
+
+test('names come from the declaration itself, not from code inside or lifetimes', async () => {
+  const names = async (path: string, text: string) => (await parseSource(path, text))!.symbols.flatMap(function all(s): string[] { return [...s.names, ...s.children.flatMap(all)]; });
+  assert.deepEqual(await names('a.go', 'package a\n\nvar cmd = &C{Run: func() {\n\tvar opts int\n\ttype T int\n\tuse(opts)\n}}\n\nvar (\n\ta, b = 1, 2\n\tc = 3\n)\n'), ['cmd', 'a', 'b', 'c']);
+  assert.deepEqual(await names('a.rs', "impl<'a> T for &'a mut Foo<'a> {\n    fn x() {}\n}\n"), ['Foo', 'Foo.x']);
+});

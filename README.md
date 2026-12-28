@@ -85,6 +85,9 @@ can read. Pin `FOCUS_REF` to a tag or branch you control.
 Each merge request gets one comment, updated on every push, with a link to the report in the job's artifacts. Without a
 token, the report still exists.
 
+Pipelines that run in a fork get no comment. They read the map from the target project if the runner has access to it.
+Otherwise they use the one from where the change started, and the report says so.
+
 ### GitHub
 
 ```yaml
@@ -111,7 +114,7 @@ GitHub offers the report as a zip download. Pull requests from forks get no comm
 ## Limits
 
 - The map is a judgement. Races, performance and risks spread over many small edits have no place on it.
-- Blank lines between symbols are not shown.
+- Blank lines between symbols are not shown, and new line endings only as a note.
 - A function that was split or merged shows up as changed plus new, not as moved.
 - A move that also changes most of the body shows up as deleted plus new.
 

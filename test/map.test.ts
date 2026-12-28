@@ -32,3 +32,8 @@ test('map problems are reported, and the valid rest still applies', () => {
   assert.match(parseMap('{').errors[0]!, /Not valid JSON/);
   assert.deepEqual(parseMap(undefined).errors, []);
 });
+
+test('a byte order mark does not unmark everything', () => {
+  const m = parseMap('\uFEFF{"areas":[{"name":"a","check":"c","code":["a.go"]}]}');
+  assert.deepEqual([m.errors, m.areas.length], [[], 2]);
+});
