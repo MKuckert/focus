@@ -37,3 +37,12 @@ test('a byte order mark does not unmark everything', () => {
   const m = parseMap('\uFEFF{"areas":[{"name":"a","check":"c","code":["a.go"]}]}');
   assert.deepEqual([m.errors, m.areas.length], [[], 2]);
 });
+
+test('alternatives work like separate globs', () => {
+  assert.ok(glob('{**/a.ts,b.ts}')('a.ts'));
+  assert.ok(glob('{src/a/,src/b/}')('src/a/x/y.ts'));
+  assert.ok(glob('a.{b,{c,d}}')('a.d'));
+  assert.ok(!glob('a.{b,c}')('a.d'));
+  assert.throws(() => glob('{a,{b,c}'), /"\{a,\{b,c\}" has an open brace/);
+  assert.ok(glob('{a,b}'.repeat(20))('ab'.repeat(10)));
+});

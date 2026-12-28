@@ -23,7 +23,7 @@ interface Comment {
   user: User | null;
 }
 interface Event {
-  pull_request?: { number: number; html_url: string; user: User; base: { sha: string }; head: { sha: string } };
+  pull_request?: { number: number; html_url: string; user: User; base: { sha: string; ref: string }; head: { sha: string } };
 }
 
 export function lastReview(reviews: Review[], author: string) {
@@ -43,6 +43,9 @@ export async function runGitHub({ git, env, log, html }: CiInput): Promise<numbe
   const base = await fork(head);
   for (const sha of [base, head, pr.base.sha]) git.need(sha);
 
+  // The event's base can be old, above all when a job runs again.
+  const tip = git.tip(pr.base.ref);
+
   let since: Input['since'];
   try {
     const last = lastReview(await api.all<Review>(`/repos/${repo}/pulls/${pr.number}/reviews`), pr.user.login);
@@ -56,7 +59,7 @@ export async function runGitHub({ git, env, log, html }: CiInput): Promise<numbe
     log(`Can't show what is new since the last review. ${message(err)}`);
   }
 
-  const report = await analyze({ git, base, head, mapFrom: pr.base.sha, label: `${repo}#${pr.number}`, ...(since ? { since } : {}) });
+  const report = await analyze({ git, base, head, mapFrom: tip ?? pr.base.sha, ...(tip ? {} : { oldMap: true }), label: `${repo}#${pr.number}`, ...(since ? { since } : {}) });
   const blob = `${env.GITHUB_SERVER_URL || 'https://github.com'}/${repo}/blob`;
   report.blob = { base: `${blob}/${base}/`, head: `${blob}/${head}/`, style: 'github' };
   report.url = pr.html_url;

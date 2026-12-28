@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { isAscii, isUtf8 } from 'node:buffer';
 
 export interface ChangedFile {
@@ -87,8 +87,8 @@ export class Git {
     return this.try(['rev-parse', 'FETCH_HEAD']);
   }
 
-  /** The working tree as a git tree, with uncommitted and new files. The real index stays untouched. */
-  snapshot(): string {
+  /** The working tree as a git tree, with uncommitted and new files, but without changes to one of them. The real index stays untouched. */
+  snapshot(except?: string): string {
     const dir = mkdtempSync(join(tmpdir(), 'focus-'));
     try {
       const index = join(dir, 'index');
@@ -101,7 +101,8 @@ export class Git {
       }
       const env = { ...process.env, GIT_INDEX_FILE: index };
       const top = this.run(['rev-parse', '--show-toplevel']).trim();
-      this.run(['-C', top, 'add', '-A'], { env });
+      const path = except && relative(top, join(top, this.run(['rev-parse', '--show-prefix']).trim(), relative(this.cwd, resolve(this.cwd, except))));
+      this.run(['-C', top, 'add', '-A', ...(path && !path.startsWith('..') ? ['--', '.', `:(exclude,top,literal)${path}`] : [])], { env });
       return this.run(['write-tree'], { env }).trim();
     } finally {
       rmSync(dir, { recursive: true, force: true });

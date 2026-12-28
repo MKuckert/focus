@@ -196,3 +196,18 @@ test('names come from the declaration itself, not from code inside or lifetimes'
   assert.deepEqual(await names('a.go', 'package a\n\nvar cmd = &C{Run: func() {\n\tvar opts int\n\ttype T int\n\tuse(opts)\n}}\n\nvar (\n\ta, b = 1, 2\n\tc = 3\n)\n'), ['cmd', 'a', 'b', 'c']);
   assert.deepEqual(await names('a.rs', "impl<'a> T for &'a mut Foo<'a> {\n    fn x() {}\n}\n"), ['Foo', 'Foo.x']);
 });
+
+test('only real suites are named by an expression', async () => {
+  const names = async (text: string) => (await parseSource('a.ts', text))!.symbols.flatMap(function all(s): string[] { return [...s.names, ...s.children.flatMap(all)]; });
+  assert.deepEqual(await names("context.drawImage(img, 0, 0);\ncontext.fillText('x', 1, 2);\ntest.describe.configure({ mode: 'serial' });\ncontext.run(store, () => {\n  a();\n});\n"), []);
+  assert.deepEqual(await names("describe.each([1, 2])('n %i', () => {\n  it('x', () => {});\n});\n\ndescribe.only(Foo.name, () => {\n  it('y', () => {});\n});\n"), ['n %i', 'n %i.x', 'Foo.name', 'Foo.name.y']);
+});
+
+test('anonymous default exports and class expressions have names', async () => {
+  const names = async (text: string) => (await parseSource('a.ts', text))!.symbols.flatMap(function all(s): string[] { return [`${s.kind} ${s.names.join()}`, ...s.children.flatMap(all)]; });
+  assert.deepEqual(await names('export default class {\n  pay() {}\n}\n'), ['class default', 'method default.pay']);
+  assert.deepEqual(await names('export default () => {\n  a();\n};\n'), ['function default']);
+  assert.deepEqual(await names('export default class Foo {\n  pay() {}\n}\n'), ['class Foo', 'method Foo.pay']);
+  assert.deepEqual(await names('const A = class {\n  pay() {}\n};\n'), ['class A', 'method A.pay']);
+  assert.deepEqual(await names('export default { a: 1 };\n'), []);
+});

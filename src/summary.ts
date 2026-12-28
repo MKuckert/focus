@@ -28,6 +28,7 @@ export function summarize(r: Report, v: View): Summary {
     const { name, check } = isArea ? area : rating.hits.find((h) => h.level === rating.level)!;
     const key = isArea ? `a${areas[0]}` : `p${rating.level}${name}`;
     const g = groups.get(key) ?? { name, checks: [check].filter(Boolean), level: rating.level, units: [], order: isArea ? areas[0]! : 1e6 };
+    if (check && !g.checks.includes(check)) g.checks.push(check);
     g.units.push(i);
     groups.set(key, g);
   });
@@ -38,7 +39,7 @@ export function summarize(r: Report, v: View): Summary {
 /** What else to check in a unit, besides what its group says. */
 export function also(v: View, i: number, g: Group): string[] {
   const { areas, hits } = v.ratings[i]!;
-  const others = [...areas.map((a) => v.areas[a]!), ...hits].filter((x) => x.name !== g.name);
+  const others = [...areas.map((a) => v.areas[a]!), ...hits].filter((x) => x.name !== g.name || (x.check && !g.checks.includes(x.check)));
   return [...new Set(others.map((x) => `also in ${x.name}${x.check ? `: ${x.check}` : ''}`))];
 }
 
@@ -61,23 +62,31 @@ export function facts(u: Unit): string {
   return [u.move ? moveText(u) : u.kind === 'file' ? '' : u.status === 'added' ? 'new' : u.status === 'deleted' ? 'deleted' : '', ...u.notes].filter(Boolean).join(', ');
 }
 
+/** Why nothing is marked, if there is no usable map. */
+export function noMap(r: Report, v: View): string | undefined {
+  if (v.broken) return "The .focus.json can't be read, so nothing is marked. Fix it, or skim everything.";
+  return !r.hasMap && v.id === 'base' ? 'The target branch has no .focus.json yet, so nothing is marked. Skim everything.' : undefined;
+}
+
 /** What the map needs once this change is merged. If the change edits the map, that is its new map. */
 export function mapNotes(r: Report): string[] {
   const v = r.views[1] ?? r.views[0];
   const out = r.views.flatMap((x) => x.errors.map((e) => `Error in the ${x.id === 'head' ? 'new map' : "target branch's map"}: ${e}`));
   if (r.oldMap) out.unshift('The current map of the target branch couldn\'t be read. The ratings use the one from where this change started.');
-  const moves = new Map<string, { from: string; to: string; names: string[] }>();
+  const moves = new Map<string, { from: string; to: string; how: string; names: string[] }>();
   v.ratings.forEach((x, i) => {
     if (!x.behind) return;
     const u = r.units[i]!;
     const from = u.move?.path ?? u.oldPath ?? u.path;
-    const m = moves.get(`${from}\n${u.path}`) ?? { from, to: u.path, names: [] };
+    const key = `${from}\n${u.path}\n${x.behind}`;
+    const m = moves.get(key) ?? { from, to: u.path, how: x.behind, names: [] };
     m.names.push(title(u));
-    moves.set(`${from}\n${u.path}`, m);
+    moves.set(key, m);
   });
-  for (const { from, to, names } of moves.values()) {
+  for (const { from, to, how, names } of moves.values()) {
     const list = names.length > 4 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ');
-    out.push(from === to ? `Marked code in ${to} has new names the map doesn't cover: ${list}` : `Marked code moved from ${from} to ${to}, which the map doesn't cover: ${list}`);
+    if (how === 'lower') out.push(`Marked code ${from === to ? `in ${to} has new names` : `moved from ${from} to ${to}`}, where the map rates it lower: ${list}`);
+    else out.push(from === to ? `Marked code in ${to} has new names the map doesn't cover: ${list}` : `Marked code moved from ${from} to ${to}, which the map doesn't cover: ${list}`);
   }
   for (const d of v.dead) out.push(`"${d.entry}" (${d.area}) matches nothing`);
   const told = new Set([...moves.values()].map((m) => m.to));

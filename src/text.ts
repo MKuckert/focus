@@ -1,4 +1,4 @@
-import { also, counts, facts, lines, mapDifference, mapNotes, plural, size, summarize, title } from './summary.ts';
+import { also, counts, facts, lines, mapDifference, mapNotes, noMap, plural, size, summarize, title } from './summary.ts';
 import type { Report, View } from './types.ts';
 
 const firstLine = (u: Report['units'][number]) => {
@@ -17,7 +17,8 @@ export function toText(r: Report, v: View, color: boolean): string {
   const close = s.close.flatMap((g) => g.units);
   const total = r.units.reduce((n, u) => n + size(u), 0);
   const out = [paint('1', `${clean(r.label)}: read ${close.length} of ${plural(r.units.length, 'change')} closely, ${lines(r, close)} of ${plural(total, 'line')}`)];
-  if (!r.hasMap && v.id === 'base') out.push('There is no .focus.json yet, so nothing is marked.');
+  const none = noMap(r, v);
+  if (none) out.push(none);
 
   for (const g of s.close) {
     out.push('', `${paint(tone[g.level], g.level.toUpperCase())}  ${paint('1', clean(g.name))}${g.checks.length ? `: ${clean(g.checks.join(' '))}` : ''}`);

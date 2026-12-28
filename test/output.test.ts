@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { runGitHub } from '../src/github.ts';
@@ -107,6 +107,12 @@ test('gitlab: the last review skips the author, bots and plain comments', () => 
   const v = [{ head_commit_sha: 'h1', base_commit_sha: 'b1', created_at: '2026-01-01T00:00:00Z' }];
   assert.deepEqual(lastReview([note(2, 'DiffNote', 2), note(1, 'DiffNote', 3), note(3, null, 4), note(5, 'DiffNote', 5, 'project_1_bot')], v, 1, 9), { who: 'ann', base: 'b1', head: 'h1' });
   assert.equal(lastReview([], v, 1, 9), undefined);
+  // A comment written on an old version after a newer one arrived is about the old one.
+  const both = [...v, { head_commit_sha: 'h2', base_commit_sha: 'b1', created_at: '2026-01-01T12:00:00Z' }];
+  assert.equal(lastReview([note(2, 'DiffNote', 2)], both, 1, 9)?.head, 'h1');
+  // GitLab moves a comment's position along with every push, so only its date tells which version it was about.
+  const later = [...v, { head_commit_sha: 'h2', base_commit_sha: 'b1', created_at: '2026-01-05T00:00:00Z' }];
+  assert.equal(lastReview([Object.assign(note(2, 'DiffNote', 2), { position: { head_sha: 'h2' } })], later, 1, 9)?.head, 'h1');
 });
 
 test('github: writes the report, then comments with its link', async () => {
@@ -236,4 +242,54 @@ test('a pattern hit in an area is named with its check, and only raises its own 
   assert.match(md, /\*\*Raw SQL\*\* \(critical\): no injection.*\n {2}- `x`.*also in ui: looks ok\n- \[ \] \*\*ui\*\* \(medium\): looks ok.*\n {2}- `y`.*also in Todo: finish it/);
   const text = toText(r, r.views[0], false);
   assert.match(text, /CRITICAL {2}Raw SQL: no injection\n.*x.*also in ui: looks ok\n\nMEDIUM {2}ui: looks ok\n.*y.*also in Todo: finish it/);
+});
+
+test('github: uses the map at the tip of the target branch', async () => {
+  const c = change();
+  c.origin.run('checkout', '-q', 'main');
+  c.origin.commit({ '.focus.json': JSON.stringify({ areas: [{ name: 'docs', check: 'c', level: 'critical', code: ['b.md'] }] }) });
+  const server = await api((method, path) => (path.includes('/compare/') ? { merge_base_commit: { sha: c.base } } : path.endsWith('/comments') && method !== 'GET' ? {} : path === '/user' ? 403 : []));
+  const event = join(c.work.dir, '.git', 'event.json');
+  const run = async (ref: string) => {
+    writeFileSync(event, JSON.stringify({ pull_request: { number: 4, html_url: 'https://github.com/o/r/pull/4', user: { login: 'x', type: 'User' }, base: { sha: c.base, ref }, head: { sha: c.head } } }));
+    await runGitHub({ git: c.work.git, env: { GITHUB_REPOSITORY: 'o/r', GITHUB_EVENT_PATH: event, GITHUB_API_URL: server.url, GITHUB_TOKEN: 't' }, log: () => {} });
+    return server.calls.filter((x) => x.method === 'POST').at(-1)!.body!.body as string;
+  };
+  assert.match(await run('main'), /\*\*docs\*\*/);
+  const old = await run('gone');
+  assert.match(old, /\*\*gate\*\*/);
+  assert.match(old, /current map of the target branch couldn't be read/);
+});
+
+test('patterns with one name and two checks show both', async () => {
+  const p = (check: string, match: string) => ({ name: 'Raw SQL', check, match });
+  const r = await review({ '.focus.json': JSON.stringify({ patterns: [p('No user input', 'aaa'), p('Has a limit', 'bbb')] }) }, { 'a.txt': 'aaa\n', 'b.txt': 'bbb\n' });
+  assert.match(toMarkdown(r, r.views[0]), /Raw SQL\*\* \(medium\): No user input Has a limit/);
+});
+
+test('a broken map is not mistaken for nothing to read', async () => {
+  const r = await review({ '.focus.json': '{ "areas": [], }', 'a.go': before['a.go'] }, { 'a.go': after['a.go'] });
+  const md = toMarkdown(r, r.views[0]);
+  assert.match(md, /### Nothing is marked/);
+  assert.match(md, /`\.focus\.json` can't be read, so nothing is marked/);
+  assert.match(toText(r, r.views[0], false), /\.focus\.json can't be read, so nothing is marked/);
+  const none = await review({ 'a.go': before['a.go'] }, { 'a.go': after['a.go'] });
+  assert.match(toMarkdown(none, none.views[0]), /### Nothing is marked/);
+});
+
+test('command line: the report is not part of the next review, and a clone without history says so', () => {
+  const c = change();
+  const g = repo();
+  g.commit(before);
+  g.run('checkout', '-q', '-b', 'feature');
+  writeFileSync(join(g.dir, 'a.go'), after['a.go']);
+  const cli = (cwd: string, ...args: string[]) => spawnSync('node', [resolve('dist/cli.js'), ...args], { cwd, encoding: 'utf8' });
+  mkdirSync(join(g.dir, 'sub'));
+  for (let i = 0; i < 2; i++) assert.match(cli(join(g.dir, 'sub'), '--html', 'report.html').stdout, /of 1 change closely/);
+  c.origin.run('checkout', '-q', 'main');
+  c.origin.commit({ 'theirs.txt': 'x\n' });
+  c.work.run('fetch', '-q', '--depth=1', 'origin', 'main:refs/remotes/origin/main');
+  const out = cli(c.work.dir);
+  assert.equal(out.status, 1);
+  assert.match(out.stderr, /git fetch --unshallow/);
 });

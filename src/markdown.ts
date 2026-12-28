@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { also, counts, facts, lines, link, mapDifference, mapNotes, plural, size, summarize, title } from './summary.ts';
+import { also, counts, facts, lines, link, mapDifference, mapNotes, noMap, plural, size, summarize, title } from './summary.ts';
 import type { Report, View } from './types.ts';
 
 export const MARKER = '<!-- focus -->';
@@ -27,9 +27,10 @@ export function toMarkdown(r: Report, v: View, o: MarkdownOptions = {}): string 
   const s = summarize(r, v);
   const close = s.close.flatMap((g) => g.units);
   const total = r.units.reduce((n, u) => n + size(u), 0);
-  const head = [MARKER, close.length ? `### Read ${close.length} of ${plural(r.units.length, 'change')} closely` : '### Nothing here needs a close read', ''];
+  const none = noMap(r, v);
+  const head = [MARKER, close.length ? `### Read ${close.length} of ${plural(r.units.length, 'change')} closely` : none ? '### Nothing is marked' : '### Nothing here needs a close read', ''];
   const parts = [`${lines(r, close)} of ${total} changed lines are in marked code. Skim the rest.`];
-  if (!r.hasMap && v.id === 'base') parts.splice(0, 1, 'The target branch has no `.focus.json` yet, so nothing is marked. Skim everything.');
+  if (none) parts.splice(0, 1, none.replace('.focus.json', '`.focus.json`'));
   if (r.since) {
     const fresh = r.units.filter((u) => !u.seen).length;
     parts.push(`Since ${r.since.who ? `${code(r.since.who)} reviewed` : 'the last review of'} ${code(r.since.sha.slice(0, 8))}: ${fresh ? `${plural(fresh, 'change')} new or different.` : 'nothing new.'}`);

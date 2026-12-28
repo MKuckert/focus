@@ -38,12 +38,10 @@ export function lastReview(notes: Note[], versions: Version[], authorId: number,
   const newest = [...versions].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
   for (const n of [...notes].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))) {
     if (n.author.id === authorId || n.author.id === botId || /^(project|group)_\d+_bot/.test(n.author.username)) continue;
-    const version =
-      n.system && n.body.startsWith('approved this merge request')
-        ? newest.find((v) => Date.parse(v.created_at) <= Date.parse(n.created_at))
-        : !n.system && n.type === 'DiffNote'
-          ? newest.find((v) => v.head_commit_sha === n.position?.head_sha)
-          : undefined;
+    if (n.system ? !n.body.startsWith('approved this merge request') : n.type !== 'DiffNote') continue;
+    // GitLab moves a comment's position along with every push, and a comment can come late on an old version. The older one is safe.
+    const dated = newest.findIndex((v) => Date.parse(v.created_at) <= Date.parse(n.created_at));
+    const version = dated < 0 ? undefined : newest[Math.max(dated, n.system ? -1 : newest.findIndex((v) => v.head_commit_sha === n.position?.head_sha))];
     if (version) return { who: n.author.username, base: version.base_commit_sha, head: version.head_commit_sha };
   }
   return undefined;

@@ -1,4 +1,4 @@
-import { counts, facts, lines, link, mapDifference, mapNotes, moveText, plural, size, summarize, title } from '../summary.ts';
+import { counts, facts, lines, link, mapDifference, mapNotes, moveText, noMap, plural, size, summarize, title } from '../summary.ts';
 import { type DiffLine, type Level, type Report, type Unit, type View } from '../types.ts';
 import { squarify } from './treemap.ts';
 
@@ -57,7 +57,7 @@ function render() {
 
   const total = report.units.filter((_, i) => shown(i)).length;
   const label = h('div', { className: 'label muted' }, report.url && /^https?:/.test(report.url) ? h('a', { href: report.url }, report.label) : report.label);
-  const headline = close.length ? `Read ${close.length} of ${plural(total, 'change')} closely` : total ? 'Nothing here needs a close read' : 'Nothing new';
+  const headline = close.length ? `Read ${close.length} of ${plural(total, 'change')} closely` : !total ? 'Nothing new' : noMap(report, view) ? 'Nothing is marked' : 'Nothing here needs a close read';
   const left = h('span', { className: 'muted' });
 
   app.replaceChildren(
@@ -114,7 +114,8 @@ function notes(): HTMLElement[] {
   const box = (name: string, list: string[]) => {
     if (list.length) out.push(h('details', { className: 'notes', open: list.length <= 6 }, h('summary', {}, `${name} (${list.length})`), h('ul', {}, ...list.map((t) => h('li', {}, t)))));
   };
-  if (!report.hasMap && view.id === 'base') out.push(h('div', { className: 'notes' }, 'The target branch has no .focus.json yet, so nothing is marked.'));
+  const none = noMap(report, view);
+  if (none) out.push(h('div', { className: 'notes' }, none));
   box('The map may need an update', mapNotes(report));
   box('Tests removed', view.removedTests);
   return out;
@@ -145,7 +146,11 @@ function drawMap() {
   host.hidden = !units.length;
 
   const tiles: HTMLElement[] = [];
-  const items = [...files].map(([path, list]) => ({ value: list.reduce((n, i) => n + value(i), 0), data: { path, list } }));
+  // Next to a huge file, a small one still needs a tile to click on.
+  const [w, high] = [host.clientWidth, host.clientHeight];
+  const pixels = Math.max(60, (12 * Math.min(w, high)) / Math.max(1, files.size - 1));
+  const least = (pixels * units.reduce((n, i) => n + value(i), 0)) / (w * high || 1);
+  const items = [...files].map(([path, list]) => ({ value: Math.max(least, list.reduce((n, i) => n + value(i), 0)), data: { path, list } }));
   for (const f of squarify(items, 0, 0, host.clientWidth, host.clientHeight)) {
     const named = f.w > 70 && f.h > 44;
     if (named) {
@@ -155,7 +160,7 @@ function drawMap() {
       tiles.push(name);
     }
     const top = named ? 16 : 0;
-    for (const t of squarify(f.data.list.map((i) => ({ value: value(i), data: i })), f.x, f.y + top, f.w - 4, f.h - top - 4)) {
+    for (const t of squarify(f.data.list.map((i) => ({ value: value(i), data: i })), f.x, f.y + top, Math.max(1, f.w - 4), Math.max(1, f.h - top - 4))) {
       const u = report.units[t.data]!;
       const level = view.ratings[t.data]!.level;
       const text = `${title(u)} in ${u.path}: ${LEVEL_NAME[level]}, ${[counts(u), facts(u)].filter(Boolean).join(', ')}`;
@@ -235,11 +240,11 @@ function card(i: number, close: boolean): HTMLDetailsElement {
 function unitBody(u: Unit, i: number): HTMLElement {
   const body = h('div', { className: 'body' });
   const rating = view.ratings[i]!;
-  const home = summarize(report, view).close.find((g) => g.units.includes(i))?.name;
+  const home = summarize(report, view).close.find((g) => g.units.includes(i));
   const extra = [
-    ...rating.areas.map((a) => view.areas[a]!).filter((a) => a.name !== home).map((a) => `Also in ${a.name}: ${a.check}`),
+    ...rating.areas.map((a) => view.areas[a]!).filter((a) => a.name !== home?.name || (a.check && !home.checks.includes(a.check))).map((a) => `Also in ${a.name}: ${a.check}`),
     ...rating.hits.map((x) => `${x.name}, line ${x.line}. ${x.check}`),
-    rating.behind && 'Marked because of where it was. The map doesn’t cover its new place.',
+    rating.behind && `Marked because of where it was. The map ${rating.behind === 'lower' ? 'rates its new place lower' : 'doesn’t cover its new place'}.`,
     rating.unparsed && 'Part of this file couldn’t be parsed, so it counts as marked.',
   ].filter((x): x is string => !!x);
   if (extra.length) body.append(h('p', { className: 'muted' }, ...extra.flatMap((t, n) => (n ? [h('br'), t] : [t]))));

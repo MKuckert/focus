@@ -1,4 +1,4 @@
-import { glob, symbolGlob } from './glob.ts';
+import { alternatives, glob, symbolGlob } from './glob.ts';
 import { isClose, LEVELS, type DiffLine, type Level, type PatternHit, type Rating } from './types.ts';
 
 export const MAP_FILE = '.focus.json';
@@ -35,6 +35,8 @@ export interface FocusMap {
   patterns: Pattern[];
   isTest: (path: string) => boolean;
   errors: string[];
+  /** Can't be read at all. */
+  broken: boolean;
 }
 
 const DEFAULT_TESTS = [
@@ -54,15 +56,18 @@ const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null 
 export function parseMap(text: string | undefined): FocusMap {
   const errors: string[] = [];
   let raw: unknown = {};
+  let broken = false;
   if (text !== undefined) {
     try {
       raw = JSON.parse(text.replace(/^\uFEFF/, ''));
     } catch (err) {
       errors.push(`Not valid JSON: ${(err as Error).message}`);
+      broken = true;
     }
   }
   if (!isObject(raw)) {
     errors.push('The map must be an object');
+    broken = true;
     raw = {};
   }
   const o = raw as Json;
@@ -98,6 +103,12 @@ export function parseMap(text: string | undefined): FocusMap {
     }
   });
   const isTest = (p: string) => testGlobs.some((g) => g(p));
+  /** Whether a glob is about tests: `src/*_test.go`, `tests/`, `*.spec.*`. */
+  const namesTests = (g: string) => {
+    const p = g.replace(/^\.?\//, '');
+    const bare = p.replaceAll('*', '');
+    return isTest(p) || isTest(bare) || (p.endsWith('.*') && ['ts', 'tsx', 'js', 'jsx', 'cs', 'java', 'go', 'rs'].some((ext) => isTest(bare + ext)));
+  };
   const entries = (v: unknown, where: string, skipTests: boolean): Entry[] =>
     list(v, where).flatMap((e) => {
       if (typeof e !== 'string' || !e.replace(/^!/, '').trim()) {
@@ -113,8 +124,9 @@ export function parseMap(text: string | undefined): FocusMap {
         if (!path || (hash >= 0 && !symbol)) throw new Error(`"${e}" must look like path or path#Symbol`);
         const match = glob(path);
         // Tests aren't part of an area unless an entry spells them out.
-        const tested = !skipTests || exclude || isTest(path);
-        return [{ text: e, exclude, path: (p: string) => match(p) && (tested || !isTest(p)), inlineTests: !skipTests || exclude || !!symbol, ...(symbol ? { symbol: symbolGlob(symbol) } : {}) }];
+        const all = !skipTests || exclude;
+        const tests = all ? [] : alternatives(path).filter(namesTests).map(glob);
+        return [{ text: e, exclude, path: (p: string) => match(p) && (all || !isTest(p) || tests.some((t) => t(p))), inlineTests: !skipTests || exclude || !!symbol, ...(symbol ? { symbol: symbolGlob(symbol) } : {}) }];
       } catch (err) {
         errors.push(`${where}: ${(err as Error).message}`);
         return [];
@@ -156,7 +168,7 @@ export function parseMap(text: string | undefined): FocusMap {
     }
   });
 
-  return { areas, safe: entries(o.safe, 'safe', false), patterns, isTest, errors };
+  return { areas, safe: entries(o.safe, 'safe', false), patterns, isTest, errors, broken };
 }
 
 export interface Side {
@@ -205,7 +217,12 @@ export function rate(map: FocusMap, diff: DiffLine[], before: Side | undefined, 
     levels.push(p.level);
   }
   const rating: Rating = { level: LEVELS.find((l) => levels.includes(l)) ?? 'skim', areas, hits };
-  if (areas.length && before && after && !areas.some((i) => selectsAny(map.areas[i]!.code, after))) rating.behind = true;
+  if (areas.length && before && after) {
+    const best = (list: number[]) => Math.min(...list.map((i) => LEVELS.indexOf(map.areas[i]!.level)));
+    const now = areas.filter((i) => selectsAny(map.areas[i]!.code, after));
+    if (!now.length) rating.behind = 'uncovered';
+    else if (best(now) > best(areas)) rating.behind = 'lower';
+  }
   if (areas.length && sides.some((s) => s.unparsed)) rating.unparsed = true;
   return rating;
 }

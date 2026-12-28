@@ -53,7 +53,7 @@ async function main(argv: string[]): Promise<number> {
   if (command === 'gitlab') return runGitLab({ git, env: process.env, log, ...(o.html ? { html: o.html } : {}) });
   if (command === 'github') return runGitHub({ git, env: process.env, log, ...(o.html ? { html: o.html } : {}) });
 
-  const head = o.head ? git.commit(o.head) : git.snapshot();
+  const head = o.head ? git.commit(o.head) : git.snapshot(o.html);
   if (command === 'check') {
     const text = git.file(head, MAP_FILE);
     if (text === undefined) throw new Error(`There is no ${MAP_FILE}`);
@@ -68,7 +68,11 @@ async function main(argv: string[]): Promise<number> {
 
   const target = o.base ?? defaultBranch(git);
   const tip = git.commit(target);
-  const fork = (rev: string) => git.try(['merge-base', tip, rev]) ?? tip;
+  const fork = (rev: string) => {
+    const base = git.try(['merge-base', tip, rev]);
+    if (!base && git.try(['rev-parse', '--is-shallow-repository']) === 'true') throw new Error(`This clone is too shallow to see where the change left ${target}. Run: git fetch --unshallow`);
+    return base ?? tip;
+  };
   const report = await analyze({
     git, head, mapFrom: tip,
     base: fork(o.head ? head : 'HEAD'),

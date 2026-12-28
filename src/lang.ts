@@ -39,13 +39,27 @@ const named = (n: Node, type: string) => n.namedChildren.filter((c) => c.type ==
 /** `*Map[K]`, `Map<K>` and `&'a mut Map<K>` are all `Map`. */
 const bareType = (s: string) => s.replace(/[<[].*$/s, '').replace(/^(?:[*&\s]|'\w+\s|(?:mut|const|dyn)\s)+/, '').trim();
 
+/** The names a variable declaration binds, also by destructuring. */
+function bound(n: Node | null): string[] {
+  if (!n) return [];
+  if (n.type === 'identifier' || n.type === 'shorthand_property_identifier_pattern') return [text(n)];
+  if (n.type === 'assignment_pattern' || n.type === 'object_assignment_pattern') return bound(n.childForFieldName('left'));
+  if (n.type === 'pair_pattern') return bound(n.childForFieldName('value'));
+  return n.namedChildren.flatMap(bound);
+}
+
+/** `describe`, `describe.only`, `describe.each([...])`, and Playwright's `test.describe`. Not `context.fillText`. */
+const SUITE = /^((test|it)\.)?(describe|context|suite)(\.(only|skip|todo|fixme|serial|parallel|concurrent|sequential|shuffle))*(\.(each|for|runIf|skipIf)\b.*)?$/s;
 const TS_FUNCTIONS = ['arrow_function', 'function_expression', 'generator_function'];
 const testCall = (n: Node): string | undefined => {
   const call = n.type === 'expression_statement' ? n.namedChild(0) : undefined;
   if (call?.type !== 'call_expression') return undefined;
-  if (!/^(describe|context|suite|it|test)\b/.test(call.childForFieldName('function')?.text ?? '')) return undefined;
+  const callee = call.childForFieldName('function')?.text ?? '';
+  if (!SUITE.test(callee) && (!/^(it|test)\b/.test(callee) || /^\w+\.describe\b/.test(callee))) return undefined;
   const title = call.childForFieldName('arguments')?.namedChild(0);
-  return title && /string/.test(title.type) ? text(title).slice(1, -1) : undefined;
+  if (title && /string/.test(title.type)) return text(title).slice(1, -1);
+  // A suite can also be named by an expression, like `Foo.name`.
+  return title && SUITE.test(callee) && !TS_FUNCTIONS.includes(title.type) ? text(title) : undefined;
 };
 
 const typescript: Lang = {
@@ -68,11 +82,16 @@ const typescript: Lang = {
     lexical_declaration: 'const',
     variable_declaration: 'const',
     expression_statement: 'test',
+    class: 'class',
+    function_expression: 'function',
+    generator_function: 'function',
+    arrow_function: 'function',
   },
   through: ['export_statement', 'ambient_declaration', 'expression_statement', 'class_body', 'statement_block', 'call_expression', 'arguments', 'arrow_function', 'function_expression'],
-  containers: ['class_declaration', 'abstract_class_declaration', 'internal_module', 'module', 'expression_statement'],
+  containers: ['class_declaration', 'abstract_class_declaration', 'class', 'lexical_declaration', 'variable_declaration', 'internal_module', 'module', 'expression_statement'],
   leading: ['comment', 'decorator'],
   names: (n) => {
+    if (n.type === 'class' || TS_FUNCTIONS.includes(n.type)) return n.parent?.type === 'export_statement' ? [text(n.childForFieldName('name')) || 'default'] : undefined;
     if (n.type === 'expression_statement') {
       const title = testCall(n);
       return title === undefined ? undefined : [title];
@@ -81,7 +100,7 @@ const typescript: Lang = {
     if (n.type === 'public_field_definition' && !TS_FUNCTIONS.includes(n.childForFieldName('value')?.type ?? '')) return undefined;
     // An interface's methods stay part of it.
     if (n.type === 'method_signature' && n.parent?.type !== 'class_body') return undefined;
-    if (n.type === 'lexical_declaration' || n.type === 'variable_declaration') return named(n, 'variable_declarator').map((d) => text(d.childForFieldName('name')));
+    if (n.type === 'lexical_declaration' || n.type === 'variable_declaration') return named(n, 'variable_declarator').flatMap((d) => bound(d.childForFieldName('name')));
     return [text(n.childForFieldName('name'))];
   },
 };
@@ -238,7 +257,7 @@ function collect(lang: Lang, parent: Node, prefix: string, out: Sym[]) {
   const children = parent.namedChildren;
   children.forEach((n, i) => {
     // `export` wraps the declaration, so its range is the wrapper's.
-    const inner = n.type === 'export_statement' ? (n.childForFieldName('declaration') ?? n) : n.type === 'expression_statement' && n.namedChild(0)?.type === 'internal_module' ? n.namedChild(0)! : n;
+    const inner = n.type === 'export_statement' ? (n.childForFieldName('declaration') ?? n.childForFieldName('value') ?? n) : n.type === 'expression_statement' && n.namedChild(0)?.type === 'internal_module' ? n.namedChild(0)! : n;
     const kind = lang.kinds[inner.type];
     const names = kind && lang.names!(inner)?.filter(Boolean);
     if (!kind || !names?.length) {
@@ -255,9 +274,9 @@ function collect(lang: Lang, parent: Node, prefix: string, out: Sym[]) {
       if (!lang.leading.includes(c.type) || lastLine(c) < from - 1 || firstLine(c) <= before) break;
       from = firstLine(c);
     }
-    const sym: Sym = { kind: kind === 'const' && isFunctionConst(inner) ? 'function' : kind === 'function' && parent.type === 'declaration_list' && lang.grammar === 'rust' && parent.parent?.type !== 'mod_item' ? 'method' : kind, names: names.map((s) => prefix + s), from, to: lastLine(n), children: [] };
+    const sym: Sym = { kind: kind === 'const' && classConst(inner) ? 'class' : kind === 'const' && isFunctionConst(inner) ? 'function' : kind === 'function' && parent.type === 'declaration_list' && lang.grammar === 'rust' && parent.parent?.type !== 'mod_item' ? 'method' : kind, names: names.map((s) => prefix + s), from, to: lastLine(n), children: [] };
     if (lang.containers.includes(inner.type)) {
-      const search = inner.type === 'expression_statement' ? testBody(inner) : inner;
+      const search = inner.type === 'expression_statement' ? testBody(inner) : kind === 'const' ? classConst(inner) : inner;
       if (search) collect(lang, search, `${sym.names[0]}.`, sym.children);
     }
     out.push(sym);
@@ -266,10 +285,17 @@ function collect(lang: Lang, parent: Node, prefix: string, out: Sym[]) {
 
 const isFunctionConst = (n: Node) => named(n, 'variable_declarator').some((d) => TS_FUNCTIONS.includes(d.childForFieldName('value')?.type ?? ''));
 
+/** The class in `const A = class {...}`. */
+function classConst(n: Node): Node | undefined {
+  const all = named(n, 'variable_declarator');
+  const value = all[0]?.childForFieldName('value');
+  return all.length === 1 && value?.type === 'class' ? value : undefined;
+}
+
 /** The body of `describe("...", () => {...})`. An `it` body has no declarations worth naming. */
 function testBody(n: Node): Node | undefined {
   const call = n.namedChild(0)!;
-  if (!/^(describe|context|suite)\b/.test(call.childForFieldName('function')?.text ?? '')) return undefined;
+  if (!SUITE.test(call.childForFieldName('function')?.text ?? '')) return undefined;
   return call.childForFieldName('arguments')?.namedChildren.at(-1)?.childForFieldName('body') ?? undefined;
 }
 

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { analyze, deadEntries } from '../src/analyze.ts';
 import { parseMap } from '../src/map.ts';
+import { mapNotes } from '../src/summary.ts';
 import type { Report } from '../src/types.ts';
 import { repo, review, type Files } from './helpers.ts';
 
@@ -49,7 +50,7 @@ test('marked code stays marked when it moves, and the map is told', async () => 
   assert.deepEqual(list(r).filter((l) => !l.includes(' - ')), ['critical src/main.go run changed +1 -0', 'skim src/main.go usage changed +1 -1', 'critical src/new.go decide changed +1 -0']);
   assert.ok(r.units.some((u) => u.notes.includes('file renamed from src/gate.go')));
   const v = r.views[0];
-  assert.equal(v.ratings[r.units.findIndex((u) => u.name === 'decide')]!.behind, true);
+  assert.equal(v.ratings[r.units.findIndex((u) => u.name === 'decide')]!.behind, 'uncovered');
   assert.deepEqual(v.dead, [{ area: 'gate', entry: 'src/gate.go' }]);
 });
 
@@ -198,7 +199,7 @@ test('marked symbols of a renamed file are shown as moved, the others are not', 
   const text = `package a\n\n${fn('decide', ...BODY)}\n${fn('other', 'x()')}`;
   const r = await review({ '.focus.json': map({ areas: [area('a.go#decide')] }), 'a.go': text }, { 'a.go': null, 'b.go': text });
   assert.deepEqual(list(r), ['skim b.go - changed +0 -0', 'critical b.go decide changed moved:a.go:decide +0 -0']);
-  assert.equal(r.views[0].ratings[1]!.behind, true);
+  assert.equal(r.views[0].ratings[1]!.behind, 'uncovered');
   // If the whole file is marked, its own entry says it all.
   const whole = await review({ '.focus.json': map({ areas: [area('a.go')] }), 'a.go': text }, { 'a.go': null, 'b.go': text });
   assert.deepEqual(list(whole), ['critical b.go - changed +0 -0']);
@@ -332,4 +333,78 @@ test('a long symbol that moved unchanged still has its code', async () => {
   const r = await review({ 'a.go': `${text}\n${fn('y', 'z()')}` }, { 'a.go': `package a\n\n${fn('y', 'z()')}`, 'b.go': text });
   const u = r.units.find((x) => x.name === 'x')!;
   assert.deepEqual([u.move?.how, u.lines.length, u.omitted], ['moved', 402, 0]);
+});
+
+test('a safe file or class does not hide a symbol that is not safe', async () => {
+  const text = `package a\n\n${fn('x', ...BODY)}\n${fn('y', 'z()')}`;
+  const r = await review({ '.focus.json': map({ safe: ['**', '!a.go#x'] }), 'a.go': text }, { 'a.go': null, 'b.go': text });
+  assert.deepEqual(list(r), ['safe b.go - changed +0 -0', 'skim b.go x changed moved:a.go:x +0 -0']);
+  const cls = (n: string) => `class ${n} {\n  one() {\n    a();\n  }\n\n  two() {\n    b();\n  }\n}\n`;
+  const swap = (...safe: string[]) => review({ '.focus.json': map({ safe }), 'a.ts': `${cls('A')}\n${cls('B')}` }, { 'a.ts': `${cls('B')}\n${cls('A')}` });
+  const moved = (await swap()).units[0]!.name;
+  assert.deepEqual((await swap('a.ts', `!a.ts#${moved}.two`)).units.map((u) => u.name), [moved, `${moved}.two`]);
+});
+
+test('an entry with alternatives spells out tests too', async () => {
+  const level = async (path: string, code: string) => {
+    const r = await review({ '.focus.json': map({ areas: [area(code)] }), [path]: 'a();\n' }, { [path]: 'b();\n' });
+    return `${r.views[0].ratings[0]!.level} ${r.views[0].dead.length}`;
+  };
+  assert.equal(await level('src/a.test.ts', 'src/*.{test,spec}.ts'), 'critical 0');
+  assert.equal(await level('src/a.test.ts', 'src/{a,b}.{ts,test.ts}'), 'critical 0');
+  assert.equal(await level('src/a.test.ts', 'src/*.{ts,js}'), 'skim 1');
+  // Only the alternative that names tests brings them in.
+  assert.equal(await level('src/b.test.ts', 'src/{*,a.test}.ts'), 'skim 1');
+});
+
+test('a member that came along is measured by its class, not by the rest of the file', async () => {
+  const cls = (n: string) => `class ${n} {\n  one() {\n    a${n}();\n  }\n\n  two() {\n    b${n}();\n  }\n}\n`;
+  const swap = (m: object) => review({ '.focus.json': map(m), 'a.ts': `x();\n\n${cls('A')}\n${cls('B')}` }, { 'a.ts': `y();\n\n${cls('B')}\n${cls('A')}` });
+  const M = (await swap({})).units.find((u) => u.move)!.name;
+  assert.deepEqual(list(await swap({ safe: [`a.ts#${M}`, `!a.ts#${M}.two`] })).map((l) => l.split(' ').slice(0, 3).join(' ')), ['skim a.ts -', `safe a.ts ${M}`, `skim a.ts ${M}.two`]);
+  assert.deepEqual(list(await swap({ areas: [area('a.ts', `!a.ts#${M}`, `a.ts#${M}.two`)] })).map((l) => l.split(' ').slice(0, 3).join(' ')), ['critical a.ts -', `skim a.ts ${M}`, `critical a.ts ${M}.two`]);
+});
+
+test('test files can be spelled out with a leading slash or any extension', async () => {
+  const level = async (path: string, code: string) => (await review({ '.focus.json': map({ areas: [area(code)] }), [path]: 'a\n' }, { [path]: 'b\n' })).views[0].ratings[0]!.level;
+  assert.equal(await level('tests/a.ts', '/tests/'), 'critical');
+  assert.equal(await level('a_test.go', './a_test.go'), 'critical');
+  assert.equal(await level('src/a.test.ts', 'src/*.test.*'), 'critical');
+  assert.equal(await level('src/a.test.ts', 'src/*.*'), 'skim');
+});
+
+test('names bound by destructuring can be marked', async () => {
+  const r = await review({ '.focus.json': map({ areas: [area('a.ts#GET')] }), 'a.ts': 'export const { GET, POST: post, x = y, ...rest } = h(1), [q] = z;\n' }, { 'a.ts': 'export const { GET, POST: post, x = y, ...rest } = h(2), [q] = z;\n' });
+  assert.deepEqual(list(r), ['critical a.ts GET, post, x, 2 more changed +1 -1']);
+});
+
+test('entries of patterns can be dead too', async () => {
+  const r = await review({ '.focus.json': map({ patterns: [{ name: 'p', check: 'c', match: 'x', code: ['gone.ts'] }, { name: 'q', check: 'c', match: 'x' }] }), 'a.ts': 'a();\n' }, { 'a.ts': 'b();\n' });
+  assert.deepEqual(r.views[0].dead, [{ area: 'p', entry: 'gone.ts' }]);
+});
+
+test('removed tests are found in every kind of suite', async () => {
+  const removed = async (open: string) => {
+    const text = (b: string) => `${open}, () => {\n  test('a', () => {\n    a();\n  });\n${b}});\n`;
+    return (await review({ 'a.test.ts': text("\n  test('b', () => {\n    b();\n  });\n") }, { 'a.test.ts': text('') })).views[0].removedTests;
+  };
+  assert.deepEqual(await removed("test.describe('s'"), ['a.test.ts: s.b']);
+  assert.deepEqual(await removed("test.describe.serial('s'"), ['a.test.ts: s.b']);
+  assert.deepEqual(await removed('describe(Foo.name'), ['a.test.ts: Foo.name.b']);
+});
+
+test('a move to a less serious area is mentioned', async () => {
+  const text = fn('x', ...BODY);
+  const m = (low: object) => map({ areas: [area('a.go'), { ...area('b.go'), name: 'other', ...low }] });
+  const run = (low: object) => review({ '.focus.json': m(low), 'a.go': `package a\n\n${text}\n${fn('y', 'z()')}`, 'b.go': 'package a\n' }, { 'a.go': `package a\n\n${fn('y', 'z()')}`, 'b.go': `package a\n\n${text}` });
+  assert.deepEqual(mapNotes(await run({ level: 'medium' })), ['Marked code moved from a.go to b.go, where the map rates it lower: x']);
+  assert.deepEqual(mapNotes(await run({})), []);
+});
+
+test('entries with wildcards around the test part spell out tests', async () => {
+  const level = async (path: string, code: string) => (await review({ '.focus.json': map({ areas: [area(code)] }), [path]: 'a\n' }, { [path]: 'b\n' })).views[0].ratings[0]!.level;
+  assert.equal(await level('src/ATest.java', 'src/*Test*.java'), 'critical');
+  assert.equal(await level('src/a.test.tsx', 'src/*.test.ts*'), 'critical');
+  assert.equal(await level('src/ATest.java', 'src/*.java'), 'skim');
+  assert.equal(await level('src/ATest.java', 'src/**'), 'skim');
 });

@@ -52,8 +52,8 @@ export interface Rating {
   /** Indices into the map's areas. */
   areas: number[];
   hits: PatternHit[];
-  /** The code is marked only because of where it was. The map doesn't cover where it is now. */
-  behind?: boolean;
+  /** The code owes its level to where it was. The map doesn't cover its new place, or rates it lower. */
+  behind?: 'uncovered' | 'lower';
   /** Part of it couldn't be parsed, so it counts as every symbol the map names in this file. */
   unparsed?: boolean;
 }
@@ -72,6 +72,8 @@ export interface View {
   errors: string[];
   /** There is no map on this side, or the change deletes it. */
   missing: boolean;
+  /** The map can't be read at all, so it marks nothing. */
+  broken: boolean;
 }
 
 export interface Report {

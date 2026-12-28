@@ -46,6 +46,7 @@ export async function analyze(input: Input): Promise<Report> {
       newFiles: newFiles(m, files.filter((f) => f.status === 'added').map((f) => f.newPath), [...paths, ...files.map((f) => f.oldPath)]),
       removedTests: all.filter((d) => isRemovedTest(m, d.unit)).map((d) => `${d.unit.path}: ${d.unit.name}`),
       errors: m.errors,
+      broken: m.broken,
       missing: (i ? headText : baseText) === undefined,
     })),
   );
@@ -76,24 +77,22 @@ export async function analyze(input: Input): Promise<Report> {
 
 const flatten = (drafts: Draft[]): Draft[] => drafts.flatMap((d) => [d, ...flatten(d.children)]);
 
-/** Drops symbols that only came along with their file or class, unless a map marks them beyond what it says about that. */
+/** Drops symbols that only came along with their file or class, unless a map says something else about them. */
 function dropQuiet(drafts: Draft[], ratings: Map<Draft, Rating[]>): Draft[] {
   const files = new Map(drafts.filter((d) => d.unit.kind === 'file').map((d) => [d.unit.path, ratings.get(d)!]));
-  const covered = (d: Draft, by: Rating[] | undefined) => ratings.get(d)!.every((r, i) => r.areas.every((a) => by?.[i]!.areas.includes(a)));
-  const visit = (list: Draft[]): Draft[] =>
-    list.flatMap((d) => {
-      const children = visit(d.children);
-      if (d.quiet && covered(d, files.get(d.unit.path))) return children;
-      if (children.length !== d.children.length) d.complete = false;
-      d.children = children;
-      // Shown as one, the class needs all its members. Otherwise it speaks for the unchanged ones.
-      if (!canMerge(d, ratings)) {
-        d.children = children.filter((c) => !c.quiet || c.children.length || !covered(c, ratings.get(d)));
-        if (d.children.length !== children.length) d.complete = false;
-      }
-      return [d];
-    });
-  return visit(drafts);
+  /** Whether the unit above says it all. What may be skipped can't speak for what may not. */
+  const told = (d: Draft, above: Rating[] | undefined) =>
+    ratings.get(d)!.every((r, i) => r.areas.every((a) => above?.[i]!.areas.includes(a)) && (r.level === 'safe' || above?.[i]!.level !== 'safe'));
+  const visit = (d: Draft, above: Rating[] | undefined): Draft[] => {
+    if (d.quiet && told(d, above)) return d.children.flatMap((c) => visit(c, above));
+    // Shown as one, a class needs all its members.
+    if (canMerge(d, ratings)) return [d];
+    const children = d.children.flatMap((c) => visit(c, ratings.get(d)));
+    if (children.length !== d.children.length) d.complete = false;
+    d.children = children;
+    return [d];
+  };
+  return drafts.flatMap((d) => visit(d, files.get(d.unit.path)));
 }
 
 /** A class that is new, gone or moved as a whole reads better in one piece, if the maps treat all of it alike. */
@@ -166,7 +165,7 @@ export async function deadEntries(git: Git, rev: string, map: FocusMap, paths = 
     return true;
   };
   const out: View['dead'] = [];
-  const groups = [...map.areas.slice(0, -1).map((a) => ({ name: a.name, code: a.code })), { name: 'safe', code: map.safe }];
+  const groups = [...map.areas.slice(0, -1).map((a) => ({ name: a.name, code: a.code })), { name: 'safe', code: map.safe }, ...map.patterns.map((p) => ({ name: p.name, code: p.code }))];
   for (const g of groups) for (const e of g.code) if (await isDead(e)) out.push({ area: g.name, entry: e.text });
   return out;
 }
