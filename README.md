@@ -132,3 +132,7 @@ src/ui/          the report page
 ```
 
 A new language needs its grammar in `scripts/build.ts` and a table in `src/lang.ts`.
+
+## License
+
+[MIT](LICENSE). Adapted code is listed in [THIRD-PARTY.md](THIRD-PARTY.md).
