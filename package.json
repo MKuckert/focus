@@ -1,0 +1,36 @@
+{
+  "name": "focus",
+  "version": "0.1.0",
+  "description": "Point code review at the changes that matter, by area and by symbol",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "bin": {
+    "focus": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "grammars",
+    "THIRD-PARTY.md"
+  ],
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "typecheck": "tsc",
+    "test": "npm run build && node --test \"test/*.test.ts\""
+  },
+  "dependencies": {
+    "web-tree-sitter": "^0.27.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "esbuild": "^0.28.2",
+    "tree-sitter-c-sharp": "^0.25.1",
+    "tree-sitter-go": "^0.25.0",
+    "tree-sitter-java": "^0.23.5",
+    "tree-sitter-rust": "^0.24.0",
+    "tree-sitter-typescript": "^0.23.2",
+    "typescript": "^7.1.2"
+  }
+}

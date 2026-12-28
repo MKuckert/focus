@@ -1,0 +1,35 @@
+name: focus
+description: Shows which changes of a pull request to read closely, by area and by symbol
+inputs:
+  token:
+    description: Token that may read the repository and write pull request comments
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+    - name: Build focus
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: npm ci --no-audit --no-fund && npm run build
+    - name: Write the report
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        FOCUS: ${{ github.action_path }}/dist/cli.js
+      run: node "$FOCUS" github --html focus-report/focus.html
+    - id: upload
+      uses: actions/upload-artifact@v4
+      with:
+        name: focus-report
+        path: focus-report/focus.html
+        overwrite: true
+    - name: Comment
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        FOCUS: ${{ github.action_path }}/dist/cli.js
+        FOCUS_REPORT_URL: ${{ steps.upload.outputs.artifact-url }}
+      run: node "$FOCUS" github

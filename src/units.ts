@@ -1,0 +1,287 @@
+import { createHash } from 'node:crypto';
+import type { ChangedFile } from './git.ts';
+import { parseSource, type Sym } from './lang.ts';
+import { diffLines, increasing, type Line } from './linediff.ts';
+import type { Side } from './map.ts';
+import type { DiffLine, Move, SymbolKind, Unit } from './types.ts';
+
+/** A unit with what is needed to rate it. */
+export interface Draft {
+  unit: Unit;
+  before?: Side;
+  after?: Side;
+  /** Units of the members of a class, module or test suite. */
+  children: Draft[];
+  /** Every member changed too, so the whole can be shown as one. */
+  complete: boolean;
+}
+
+/** One side of a symbol. */
+interface Item {
+  file: number;
+  path: string;
+  kind: SymbolKind;
+  names: string[];
+  name: string;
+  /** Name without its container. */
+  short: string;
+  parent?: Item;
+  members: number;
+  /** Only its own lines. Those of members belong to the members. */
+  lines: Line[];
+  unparsed: boolean;
+}
+
+const MAX_LINES = 3000;
+/** Long runs of unchanged lines are cut in symbols longer than this. */
+const FULL_CONTEXT = 300;
+
+const toLines = (text: string): Line[] => {
+  const lines = text.split('\n').map((t, i) => ({ no: i + 1, text: t.endsWith('\r') ? t.slice(0, -1) : t }));
+  if (lines.at(-1)?.text === '') lines.pop();
+  return lines;
+};
+const blank = (l: Line) => !l.text.trim();
+
+interface Tree {
+  items: Item[];
+  /** Lines outside all symbols. */
+  rest: Line[];
+  restUnparsed: boolean;
+}
+
+async function read(file: number, path: string, source: string): Promise<Tree> {
+  const text = source.replace(/^\uFEFF/, '');
+  const lines = toLines(text);
+  const parsed = text ? await parseSource(path, text) : undefined;
+  if (!parsed) return { items: [], rest: lines, restUnparsed: false };
+  const items: Item[] = [];
+  const isBroken = (own: Line[]) => parsed.broken.some(([a, b]) => own.some((l) => a <= l.no && l.no <= b));
+  /** Lines of a range that no member covers. Blank lines between members say nothing. */
+  const own = (from: number, to: number, members: Sym[]) => {
+    const all = lines.slice(from - 1, to);
+    if (!members.length) return all;
+    return all.filter((l) => !blank(l) && !members.some((m) => m.from <= l.no && l.no <= m.to));
+  };
+  const add = (s: Sym, parent?: Item) => {
+    const name = s.names[0]!;
+    const ownLines = own(s.from, s.to, s.children);
+    const item: Item = {
+      file, path, kind: s.kind, names: s.names, name,
+      short: parent && name.startsWith(`${parent.name}.`) ? name.slice(parent.name.length + 1) : name.slice(name.lastIndexOf('.') + 1),
+      ...(parent ? { parent } : {}),
+      members: s.children.length,
+      lines: ownLines,
+      unparsed: isBroken(ownLines),
+    };
+    items.push(item);
+    for (const c of s.children) add(c, item);
+  };
+  for (const s of parsed.symbols) add(s);
+  const rest = own(1, lines.length, parsed.symbols).filter((l) => !blank(l));
+  return { items, rest, restUnparsed: isBroken(rest) };
+}
+
+/** Removes the shared indentation, so code can move between a class and a module without looking changed. */
+function dedent(lines: Line[]): Line[] {
+  const indent = Math.min(...lines.filter((l) => !blank(l)).map((l) => /^\s*/.exec(l.text)![0].length));
+  return indent > 0 && Number.isFinite(indent) ? lines.map((l) => ({ no: l.no, text: l.text.slice(indent) })) : lines;
+}
+
+const joined = (lines: Line[]) => lines.map((l) => l.text).join('\n');
+/** Text with the symbol's own name taken out, to recognise renames. */
+const nameless = (i: Item) => joined(dedent(i.lines)).split(/\b/).map((w) => (w === i.short ? '\0' : w)).join('');
+
+/** Share of lines two bodies have in common, from 0 to 1. Lines like `}` don't count. */
+function similarity(a: string[], b: string[]): number {
+  if (!a.length || !b.length) return 0;
+  const counts = new Map<string, number>();
+  for (const l of a) counts.set(l, (counts.get(l) ?? 0) + 1);
+  let common = 0;
+  for (const l of b) {
+    const n = counts.get(l) ?? 0;
+    if (n) {
+      common++;
+      counts.set(l, n - 1);
+    }
+  }
+  return (2 * common) / (a.length + b.length);
+}
+
+const isCallable = (k: SymbolKind) => k === 'function' || k === 'method' || k === 'property';
+const sameKind = (a: Item, b: Item) => a.kind === b.kind || (isCallable(a.kind) && isCallable(b.kind));
+
+/** Finds which old symbol became which new one: first in place, then anywhere in the change. */
+function match(olds: Item[], news: Item[]): Map<Item, Item> {
+  const pairs = new Map<Item, Item>();
+  const taken = new Set<Item>();
+  const take = (o: Item, n: Item) => {
+    pairs.set(n, o);
+    taken.add(o);
+  };
+  const openOld = () => olds.filter((o) => !taken.has(o));
+  const openNew = () => news.filter((n) => !pairs.has(n));
+  const text = new Map([...olds, ...news].map((i) => [i, nameless(i)]));
+  const bags = new Map([...olds, ...news].map((i) => [i, text.get(i)!.split('\n').map((l) => l.trim()).filter((l) => l.length > 2)]));
+  const like = (o: Item, n: Item) => (text.get(o) === text.get(n) ? 1 : similarity(bags.get(o)!, bags.get(n)!));
+
+  /** Pairs the best candidates that share a key, if they are similar enough. */
+  const pass = (key: (i: Item) => string | undefined, least: number) => {
+    const groups = new Map<string, Item[]>();
+    for (const o of openOld()) {
+      const k = key(o);
+      if (k !== undefined) groups.set(k, [...(groups.get(k) ?? []), o]);
+    }
+    const found: { o: Item; n: Item; s: number }[] = [];
+    for (const n of openNew()) {
+      const k = key(n);
+      for (const o of (k !== undefined && groups.get(k)) || []) {
+        if (!sameKind(o, n)) continue;
+        const s = like(o, n);
+        if (s >= least) found.push({ o, n, s });
+      }
+    }
+    found.sort((a, b) => b.s - a.s);
+    for (const { o, n } of found) if (!taken.has(o) && !pairs.has(n)) take(o, n);
+  };
+
+  pass((i) => `${i.file}\n${i.name}`, 0);
+  pass((i) => `${i.short}\n${text.get(i)}`, 1);
+  pass((i) => i.name, 0.4);
+  pass((i) => i.short, 0.6);
+  // A new name needs more evidence. One-liners are too often alike by chance.
+  pass((i) => (bags.get(i)!.length >= 3 ? text.get(i) : undefined), 1);
+  pass((i) => (bags.get(i)!.length >= 2 ? `${i.file}\n${text.get(i)}` : undefined), 1);
+  if (openOld().length * openNew().length <= 1_000_000) pass((i) => (bags.get(i)!.length >= 4 ? '' : undefined), 0.75);
+  return pairs;
+}
+
+function trim(lines: DiffLine[], full: boolean): { lines: DiffLine[]; omitted: number } {
+  let out = lines;
+  if (!full) {
+    const near = new Set<number>();
+    lines.forEach((l, i) => {
+      if (l[0] !== ' ') for (let k = i - 3; k <= i + 3; k++) near.add(k);
+    });
+    out = lines.filter((_, i) => near.has(i));
+  }
+  return { lines: out.slice(0, MAX_LINES), omitted: Math.max(0, out.length - MAX_LINES) };
+}
+
+const count = (lines: DiffLine[], op: '+' | '-') => lines.reduce((n, l) => n + (l[0] === op ? 1 : 0), 0);
+const squash = (lines: Line[]) => lines.map((l) => l.text.replace(/\s+/g, '')).join('');
+
+function build(path: string, oldPath: string | undefined, kind: Unit['kind'], name: string, a: Line[] | undefined, b: Line[] | undefined, move?: Move, notes: string[] = []): Unit {
+  const [x, y] = move ? [dedent(a ?? []), dedent(b ?? [])] : [a ?? [], b ?? []];
+  const diff = diffLines(x, y);
+  const added = count(diff, '+');
+  const removed = count(diff, '-');
+  if (a && b && added + removed && squash(x) === squash(y)) notes = [...notes, 'only whitespace changed'];
+  const id = createHash('sha256')
+    .update(JSON.stringify([path, oldPath, kind, name, move, notes, a && joined(x), b && joined(y)]))
+    .digest('hex')
+    .slice(0, 16);
+  return {
+    id, path, ...(oldPath && oldPath !== path ? { oldPath } : {}), kind, name,
+    status: !a ? 'added' : !b ? 'deleted' : 'changed',
+    ...(move ? { move } : {}),
+    notes, added, removed, ...trim(diff, kind !== 'file' && diff.length <= FULL_CONTEXT),
+  };
+}
+
+const side = (i: Item): Side => ({ path: i.path, names: i.names, unparsed: i.unparsed });
+
+/** Turns changed files into units. Every changed line ends up in exactly one, except blank lines between symbols. */
+export async function toDrafts(files: ChangedFile[]): Promise<Draft[]> {
+  const before: Tree[] = [];
+  const after: Tree[] = [];
+  for (const [i, f] of files.entries()) {
+    before.push(await read(i, f.oldPath, f.status === 'added' ? '' : f.oldText));
+    after.push(await read(i, f.newPath, f.status === 'deleted' ? '' : f.newText));
+  }
+  const olds = before.flatMap((t) => t.items);
+  const news = after.flatMap((t) => t.items);
+  const pairs = match(olds, news);
+  const reordered = findReordered(pairs, news);
+
+  const drafts = new Map<Item, Draft>();
+  for (const n of news) {
+    const o = pairs.get(n);
+    const file = files[n.file]!;
+    if (!o) {
+      drafts.set(n, { unit: build(n.path, undefined, n.kind, label(n), undefined, n.lines), after: side(n), children: [], complete: false });
+      continue;
+    }
+    const how = o.file !== n.file ? 'moved' : o.name !== n.name ? 'renamed' : reordered.has(n) ? 'reordered' : undefined;
+    if (!how && joined(o.lines) === joined(n.lines)) continue;
+    const move = how && { how, path: o.path, name: label(o) } as Move | undefined;
+    drafts.set(n, { unit: build(n.path, move ? undefined : file.oldPath, n.kind, label(n), o.lines, n.lines, move), before: side(o), after: side(n), children: [], complete: false });
+  }
+  const gone = new Set(pairs.values());
+  for (const o of olds)
+    if (!gone.has(o)) {
+      const f = files[o.file]!;
+      const path = f.status === 'deleted' ? f.oldPath : f.newPath;
+      drafts.set(o, { unit: build(path, f.oldPath, o.kind, label(o), o.lines, undefined), before: side(o), children: [], complete: false });
+    }
+
+  const out: Draft[] = [];
+  for (const [item, d] of drafts) {
+    const parent = item.parent && drafts.get(item.parent);
+    if (parent) parent.children.push(d);
+    else out.push(d);
+  }
+  for (const [item, d] of drafts) d.complete = d.children.length === item.members;
+
+  files.forEach((f, i) => {
+    const rest = restOf(f, before[i]!, after[i]!, [...drafts.values()].some((d) => d.before?.path === f.oldPath || d.after?.path === f.newPath));
+    if (rest) out.push(rest);
+  });
+  return out;
+}
+
+const label = (i: Item) => (i.names.length > 4 ? [...i.names.slice(0, 3), `${i.names.length - 3} more`] : i.names).join(', ');
+
+/** Symbols that changed places within their file. The fewest that explain the new order. */
+function findReordered(pairs: Map<Item, Item>, news: Item[]): Set<Item> {
+  const groups = new Map<Item | number, Item[]>();
+  for (const n of news) {
+    const o = pairs.get(n);
+    if (!o || o.file !== n.file) continue;
+    const key = n.parent ?? n.file;
+    groups.set(key, [...(groups.get(key) ?? []), n]);
+  }
+  const out = new Set<Item>();
+  for (const list of groups.values()) {
+    const kept = new Set(increasing(list.map((n) => pairs.get(n)!.lines[0]?.no ?? 0)));
+    list.forEach((n, i) => {
+      if (!kept.has(i)) out.add(n);
+    });
+  }
+  return out;
+}
+
+/** What changed in a file outside its symbols, and facts about the file itself. */
+function restOf(f: ChangedFile, a: Tree, b: Tree, hasUnits: boolean): Draft | undefined {
+  const path = f.status === 'deleted' ? f.oldPath : f.newPath;
+  const notes: string[] = [];
+  if (f.status === 'changed' && f.oldPath !== f.newPath) notes.push(`file renamed from ${f.oldPath}`);
+  if (f.status === 'changed' && f.oldMode !== f.newMode) notes.push(`mode ${f.oldMode} → ${f.newMode}`);
+  if (f.status === 'added') notes.push('new file');
+  if (f.status === 'deleted') notes.push('file deleted');
+  if (f.binary) notes.push('binary');
+  const facts = f.binary || notes.some((n) => /^(mode|file renamed)/.test(n));
+  const oldLines = f.status === 'added' ? undefined : a.rest;
+  const newLines = f.status === 'deleted' ? undefined : b.rest;
+  const same = joined(a.rest) === joined(b.rest);
+  if (same && !facts) {
+    if (hasUnits) return undefined;
+    // Something must have changed: line endings, blank lines, or an empty file came or went.
+    if (f.status === 'changed') notes.push('only blank lines or line endings changed');
+  }
+  const names: string[] = [];
+  const draft: Draft = { unit: build(path, f.oldPath, 'file', '', oldLines, newLines, undefined, notes), children: [], complete: false };
+  if (oldLines) draft.before = { path: f.oldPath, names, unparsed: a.restUnparsed };
+  if (newLines) draft.after = { path: f.newPath, names, unparsed: b.restUnparsed };
+  return draft;
+}
