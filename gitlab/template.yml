@@ -1,0 +1,27 @@
+# focus on GitLab merge requests. Setup: README, "GitLab".
+focus:
+  stage: test
+  image: node:22
+  needs: []
+  cache: []
+  before_script: []
+  interruptible: true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  variables:
+    FOCUS_REPO: https://github.com/MKuckert/focus.git
+    FOCUS_REF: main
+  script:
+    - FOCUS_DIR=$(mktemp -d)
+    - git clone --quiet --depth 1 --branch "$FOCUS_REF" "$FOCUS_REPO" "$FOCUS_DIR"
+    - (cd "$FOCUS_DIR" && npm ci --no-audit --no-fund && npm run build)
+    # For a GitLab with its own certificate authority.
+    - if [ -s "${CI_SERVER_TLS_CA_FILE:-}" ]; then export NODE_EXTRA_CA_CERTS="$CI_SERVER_TLS_CA_FILE"; fi
+    - node "$FOCUS_DIR/dist/cli.js" gitlab --html focus-report/index.html
+  allow_failure: true
+  artifacts:
+    when: always
+    expose_as: focus report
+    paths:
+      - focus-report/index.html
+    expire_in: 30 days

@@ -1,0 +1,29 @@
+{
+  "areas": [
+    {
+      "name": "rating",
+      "check": "Marked code can't end up as skim or safe: not by moving, not by failing to parse, not through the change's own map",
+      "level": "critical",
+      "code": ["src/map.ts", "src/glob.ts", "src/analyze.ts"]
+    },
+    {
+      "name": "completeness",
+      "check": "Every changed line still ends up in a unit",
+      "level": "critical",
+      "code": ["src/units.ts", "src/linediff.ts", "src/lang.ts#collect", "src/lang.ts#untangle", "src/git.ts#Git.changes", "src/git.ts#Git.snapshot"]
+    },
+    {
+      "name": "untrusted input",
+      "check": "Names and code from the change can't run anything: page script, Markdown, GitLab quick actions",
+      "level": "high",
+      "code": ["src/html.ts", "src/markdown.ts", "src/ui/report.html", "src/gitlab.ts#noQuickActions", "scripts/build.ts"]
+    },
+    {
+      "name": "tokens and CI",
+      "check": "Tokens go only to the configured API, and the jobs run no code from the change",
+      "level": "high",
+      "code": ["src/api.ts", "action.yml", "gitlab/", ".github/workflows/", "package.json", ".npmrc"]
+    }
+  ],
+  "safe": ["package-lock.json"]
+}
