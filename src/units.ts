@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { ChangedFile } from './git.ts';
-import { parseSource, type Sym } from './lang.ts';
+import { isSource, parseSource, type Sym } from './lang.ts';
 import { diffLines, increasing, type Line } from './linediff.ts';
 import type { Side } from './map.ts';
 import type { DiffLine, Move, SymbolKind, Unit } from './types.ts';
@@ -8,12 +8,16 @@ import type { DiffLine, Move, SymbolKind, Unit } from './types.ts';
 /** A unit with what is needed to rate it. */
 export interface Draft {
   unit: Unit;
+  /** The complete diff. The unit's own lines may be cut for display. */
+  diff: DiffLine[];
   before?: Side;
   after?: Side;
   /** Units of the members of a class, module or test suite. */
   children: Draft[];
   /** Every member changed too, so the whole can be shown as one. */
   complete: boolean;
+  /** Unchanged, only its file was renamed. Worth showing if a map marks the symbol. */
+  quiet?: boolean;
 }
 
 /** One side of a symbol. */
@@ -50,11 +54,11 @@ interface Tree {
   restUnparsed: boolean;
 }
 
-async function read(file: number, path: string, source: string): Promise<Tree> {
+async function read(file: number, path: string, source: string, binary: boolean): Promise<Tree> {
   const text = source.replace(/^\uFEFF/, '');
   const lines = toLines(text);
   const parsed = text ? await parseSource(path, text) : undefined;
-  if (!parsed) return { items: [], rest: lines, restUnparsed: false };
+  if (!parsed) return { items: [], rest: lines, restUnparsed: isSource(path) && (binary || text !== '') };
   const items: Item[] = [];
   const isBroken = (own: Line[]) => parsed.broken.some(([a, b]) => own.some((l) => a <= l.no && l.no <= b));
   /** Lines of a range that no member covers. Blank lines between members say nothing. */
@@ -171,22 +175,23 @@ function trim(lines: DiffLine[], full: boolean): { lines: DiffLine[]; omitted: n
 const count = (lines: DiffLine[], op: '+' | '-') => lines.reduce((n, l) => n + (l[0] === op ? 1 : 0), 0);
 const squash = (lines: Line[]) => lines.map((l) => l.text.replace(/\s+/g, '')).join('');
 
-function build(path: string, oldPath: string | undefined, kind: Unit['kind'], name: string, a: Line[] | undefined, b: Line[] | undefined, move?: Move, notes: string[] = []): Unit {
+function build(path: string, oldPath: string | undefined, kind: Unit['kind'], name: string, a: Line[] | undefined, b: Line[] | undefined, move?: Move, notes: string[] = [], content = ''): Pick<Draft, 'unit' | 'diff'> {
   const [x, y] = move ? [dedent(a ?? []), dedent(b ?? [])] : [a ?? [], b ?? []];
   const diff = diffLines(x, y);
   const added = count(diff, '+');
   const removed = count(diff, '-');
   if (a && b && added + removed && squash(x) === squash(y)) notes = [...notes, 'only whitespace changed'];
   const id = createHash('sha256')
-    .update(JSON.stringify([path, oldPath, kind, name, move, notes, a && joined(x), b && joined(y)]))
+    .update(JSON.stringify([path, oldPath, kind, name, move, notes, a && joined(x), b && joined(y), content]))
     .digest('hex')
     .slice(0, 16);
-  return {
+  const unit: Unit = {
     id, path, ...(oldPath && oldPath !== path ? { oldPath } : {}), kind, name,
     status: !a ? 'added' : !b ? 'deleted' : 'changed',
     ...(move ? { move } : {}),
     notes, added, removed, ...trim(diff, kind !== 'file' && diff.length <= FULL_CONTEXT),
   };
+  return { unit, diff };
 }
 
 const side = (i: Item): Side => ({ path: i.path, names: i.names, unparsed: i.unparsed });
@@ -196,8 +201,8 @@ export async function toDrafts(files: ChangedFile[]): Promise<Draft[]> {
   const before: Tree[] = [];
   const after: Tree[] = [];
   for (const [i, f] of files.entries()) {
-    before.push(await read(i, f.oldPath, f.status === 'added' ? '' : f.oldText));
-    after.push(await read(i, f.newPath, f.status === 'deleted' ? '' : f.newText));
+    before.push(await read(i, f.oldPath, f.status === 'added' ? '' : f.oldText, f.oldBinary));
+    after.push(await read(i, f.newPath, f.status === 'deleted' ? '' : f.newText, f.newBinary));
   }
   const olds = before.flatMap((t) => t.items);
   const news = after.flatMap((t) => t.items);
@@ -209,20 +214,21 @@ export async function toDrafts(files: ChangedFile[]): Promise<Draft[]> {
     const o = pairs.get(n);
     const file = files[n.file]!;
     if (!o) {
-      drafts.set(n, { unit: build(n.path, undefined, n.kind, label(n), undefined, n.lines), after: side(n), children: [], complete: false });
+      drafts.set(n, { ...build(n.path, undefined, n.kind, label(n), undefined, n.lines), after: side(n), children: [], complete: false });
       continue;
     }
     const how = o.file !== n.file ? 'moved' : o.name !== n.name ? 'renamed' : reordered.has(n) ? 'reordered' : undefined;
-    if (!how && joined(o.lines) === joined(n.lines)) continue;
-    const move = how && { how, path: o.path, name: label(o) } as Move | undefined;
-    drafts.set(n, { unit: build(n.path, move ? undefined : file.oldPath, n.kind, label(n), o.lines, n.lines, move), before: side(o), after: side(n), children: [], complete: false });
+    const quiet = !how && joined(o.lines) === joined(n.lines);
+    if (quiet && o.path === n.path) continue;
+    const move: Move | undefined = how || quiet ? { how: how ?? 'moved', path: o.path, name: label(o) } : undefined;
+    drafts.set(n, { ...(quiet ? { quiet } : {}), ...build(n.path, move ? undefined : file.oldPath, n.kind, label(n), o.lines, n.lines, move), before: side(o), after: side(n), children: [], complete: false });
   }
   const gone = new Set(pairs.values());
   for (const o of olds)
     if (!gone.has(o)) {
       const f = files[o.file]!;
       const path = f.status === 'deleted' ? f.oldPath : f.newPath;
-      drafts.set(o, { unit: build(path, f.oldPath, o.kind, label(o), o.lines, undefined), before: side(o), children: [], complete: false });
+      drafts.set(o, { ...build(path, f.oldPath, o.kind, label(o), o.lines, undefined), before: side(o), children: [], complete: false });
     }
 
   const out: Draft[] = [];
@@ -269,8 +275,9 @@ function restOf(f: ChangedFile, a: Tree, b: Tree, hasUnits: boolean): Draft | un
   if (f.status === 'changed' && f.oldMode !== f.newMode) notes.push(`mode ${f.oldMode} → ${f.newMode}`);
   if (f.status === 'added') notes.push('new file');
   if (f.status === 'deleted') notes.push('file deleted');
-  if (f.binary) notes.push('binary');
-  const facts = f.binary || notes.some((n) => /^(mode|file renamed)/.test(n));
+  const binary = f.oldBinary || f.newBinary;
+  if (binary) notes.push('binary');
+  const facts = binary || notes.some((n) => /^(mode|file renamed)/.test(n));
   const oldLines = f.status === 'added' ? undefined : a.rest;
   const newLines = f.status === 'deleted' ? undefined : b.rest;
   const same = joined(a.rest) === joined(b.rest);
@@ -280,7 +287,7 @@ function restOf(f: ChangedFile, a: Tree, b: Tree, hasUnits: boolean): Draft | un
     if (f.status === 'changed') notes.push('only blank lines or line endings changed');
   }
   const names: string[] = [];
-  const draft: Draft = { unit: build(path, f.oldPath, 'file', '', oldLines, newLines, undefined, notes), children: [], complete: false };
+  const draft: Draft = { ...build(path, f.oldPath, 'file', '', oldLines, newLines, undefined, notes, binary ? `${f.oldId} ${f.newId}` : ''), children: [], complete: false };
   if (oldLines) draft.before = { path: f.oldPath, names, unparsed: a.restUnparsed };
   if (newLines) draft.after = { path: f.newPath, names, unparsed: b.restUnparsed };
   return draft;

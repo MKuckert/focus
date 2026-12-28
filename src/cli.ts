@@ -8,7 +8,7 @@ import { runGitHub } from './github.ts';
 import { runGitLab } from './gitlab.ts';
 import { toHtml } from './html.ts';
 import { toMarkdown } from './markdown.ts';
-import { toText } from './text.ts';
+import { clean, toText } from './text.ts';
 
 const HELP = `focus: which changes to read closely, which to skim
 
@@ -59,8 +59,8 @@ async function main(argv: string[]): Promise<number> {
     if (text === undefined) throw new Error(`There is no ${MAP_FILE}`);
     const map = parseMap(text);
     const dead = await deadEntries(git, head, map);
-    for (const e of map.errors) log(e);
-    for (const d of dead) log(`"${d.entry}" (${d.area}) matches nothing`);
+    for (const e of map.errors) log(clean(e));
+    for (const d of dead) log(clean(`"${d.entry}" (${d.area}) matches nothing`));
     if (map.errors.length || dead.length) return 1;
     log(`${MAP_FILE} is fine.`);
     return 0;

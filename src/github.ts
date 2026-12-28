@@ -74,7 +74,9 @@ export async function runGitHub({ git, env, log, html }: CiInput): Promise<numbe
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, toMarkdown(report, report.views[0], options));
   try {
     const comments = await api.all<Comment>(`/repos/${repo}/issues/${pr.number}/comments`);
-    const old = comments.find((c) => c.user?.type === 'Bot' && c.body?.startsWith(MARKER));
+    // A workflow's own token may not ask who it is, but it always posts as a bot.
+    const me = await api.call<User>('GET', '/user').then((u) => u.login, () => undefined);
+    const old = comments.find((c) => (me ? c.user?.login === me : c.user?.type === 'Bot') && c.body?.startsWith(MARKER));
     const body = toMarkdown(report, report.views[0], { ...options, ...(old?.body ? { previous: old.body } : {}) });
     if (old) await api.call('PATCH', `/repos/${repo}/issues/comments/${old.id}`, { body });
     else await api.call('POST', `/repos/${repo}/issues/${pr.number}/comments`, { body });

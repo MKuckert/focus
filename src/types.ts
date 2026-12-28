@@ -69,6 +69,8 @@ export interface View {
   /** Tests that are gone. */
   removedTests: string[];
   errors: string[];
+  /** There is no map on this side, or the change deletes it. */
+  missing: boolean;
 }
 
 export interface Report {

@@ -23,13 +23,16 @@ const WHOLE = 150;
 export async function analyze(input: Input): Promise<Report> {
   const { git, base, head } = input;
   const files = git.changes(base, head);
-  const drafts = await toDrafts(files);
+  let drafts = await toDrafts(files);
   const baseText = git.file(input.mapFrom, MAP_FILE);
   // A branch that is behind has an old map, not a new one. Only its own edits count.
-  const headText = git.file(head, MAP_FILE) !== git.file(base, MAP_FILE) ? git.file(head, MAP_FILE) : undefined;
+  const headText = git.file(head, MAP_FILE);
+  const edited = headText !== git.file(base, MAP_FILE) && headText !== baseText;
   const maps = [parseMap(baseText)];
-  if (headText !== undefined && headText !== baseText) maps.push(parseMap(headText));
+  if (edited) maps.push(parseMap(headText));
 
+  const ratings = new Map<Draft, Rating[]>(flatten(drafts).map((d) => [d, maps.map((m) => rate(m, d.diff, d.before, d.after))]));
+  drafts = dropQuiet(drafts, ratings);
   const all = flatten(drafts);
   const paths = git.paths(head);
   const views = await Promise.all(
@@ -41,11 +44,11 @@ export async function analyze(input: Input): Promise<Report> {
       newFiles: newFiles(m, files.filter((f) => f.status === 'added').map((f) => f.newPath), [...paths, ...files.map((f) => f.oldPath)]),
       removedTests: all.filter((d) => isRemovedTest(m, d.unit)).map((d) => `${d.unit.path}: ${d.unit.name}`),
       errors: m.errors,
+      missing: (i ? headText : baseText) === undefined,
     })),
   );
 
   const units: Unit[] = [];
-  const ratings = new Map<Draft, Rating[]>(all.map((d) => [d, maps.map((m) => rate(m, d.unit, d.before, d.after))]));
   const emit = (d: Draft) => {
     if (canMerge(d, ratings)) {
       units.push(merged(d));
@@ -70,6 +73,21 @@ export async function analyze(input: Input): Promise<Report> {
 }
 
 const flatten = (drafts: Draft[]): Draft[] => drafts.flatMap((d) => [d, ...flatten(d.children)]);
+
+/** Drops unchanged symbols of renamed files, unless a map marks them beyond what it says about the file. */
+function dropQuiet(drafts: Draft[], ratings: Map<Draft, Rating[]>): Draft[] {
+  const files = new Map(drafts.filter((d) => d.unit.kind === 'file').map((d) => [d.unit.path, ratings.get(d)!]));
+  const visit = (list: Draft[]): Draft[] =>
+    list.flatMap((d) => {
+      const children = visit(d.children);
+      const told = files.get(d.unit.path);
+      if (d.quiet && ratings.get(d)!.every((r, i) => r.areas.every((a) => told?.[i]!.areas.includes(a)))) return children;
+      if (children.length !== d.children.length) d.complete = false;
+      d.children = children;
+      return [d];
+    });
+  return visit(drafts);
+}
 
 /** A class that is new, gone or moved as a whole reads better in one piece, if the maps treat all of it alike. */
 function canMerge(d: Draft, ratings: Map<Draft, Rating[]>): boolean {
@@ -120,14 +138,15 @@ function newFiles(map: FocusMap, added: string[], paths: string[]): string[] {
 
 /** Map entries that select nothing at a commit. A rename has to update the map. */
 export async function deadEntries(git: Git, rev: string, map: FocusMap, paths = git.paths(rev)): Promise<View['dead']> {
-  const symbols = new Map<string, Promise<string[]>>();
+  const symbols = new Map<string, Promise<string[] | undefined>>();
+  // undefined: can't be parsed, so nothing is known about its symbols.
   const names = (path: string) => {
     let s = symbols.get(path);
     if (!s) {
       s = (async () => {
         const parsed = await parseSource(path, git.file(rev, path) ?? '');
         const all = (list: Sym[]): string[] => list.flatMap((x) => [...x.names, ...all(x.children)]);
-        return parsed ? all(parsed.symbols) : [];
+        return parsed ? all(parsed.symbols) : isSource(path) ? undefined : [];
       })();
       symbols.set(path, s);
     }
@@ -136,7 +155,7 @@ export async function deadEntries(git: Git, rev: string, map: FocusMap, paths = 
   const isDead = async (e: Entry) => {
     const files = paths.filter(e.path);
     if (!e.symbol) return !files.length;
-    for (const f of files) if ((await names(f)).some(e.symbol)) return false;
+    for (const f of files) if ((await names(f))?.some(e.symbol) ?? true) return false;
     return true;
   };
   const out: View['dead'] = [];

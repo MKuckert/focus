@@ -1,5 +1,5 @@
 import { glob, symbolGlob } from './glob.ts';
-import { isClose, LEVELS, type Level, type PatternHit, type Rating, type Unit } from './types.ts';
+import { isClose, LEVELS, type DiffLine, type Level, type PatternHit, type Rating } from './types.ts';
 
 export const MAP_FILE = '.focus.json';
 
@@ -170,34 +170,42 @@ export interface Side {
 /** Rust keeps unit tests in a `tests` module next to the code. */
 export const isInlineTest = (path: string, name: string) => path.endsWith('.rs') && /^tests?(\.|$)/.test(name);
 
-function selects(code: Entry[], s: Side): boolean {
+/** Whether the entries, in order, select this one name. undefined: code outside all symbols. */
+function selectsName(code: Entry[], s: Side, name: string | undefined, maybe: 'include' | 'exclude'): boolean {
   let hit = false;
   for (const e of code) {
-    if (e.exclude ? !hit : hit) continue;
     if (!e.path(s.path)) continue;
-    if (!e.inlineTests && s.names.length && s.names.every((n) => isInlineTest(s.path, n))) continue;
-    if (!e.symbol || s.names.some(e.symbol) || (s.unparsed && !e.exclude)) hit = !e.exclude;
+    if (!e.inlineTests && name !== undefined && isInlineTest(s.path, name)) continue;
+    // Unparsed code may be any symbol, so what a symbol entry does to it depends on which mistake is worse.
+    const match = !e.symbol || (s.unparsed ? e.exclude === (maybe === 'exclude') : name !== undefined && e.symbol(name));
+    if (match) hit = !e.exclude;
   }
   return hit;
 }
 
-/** Rates a unit. Both sides count for areas, so marked code stays marked when it moves. Safe code must be safe on both. */
-export function rate(map: FocusMap, unit: Unit, before: Side | undefined, after: Side | undefined): Rating {
+const namesOf = (s: Side): (string | undefined)[] => (s.names.length ? s.names : [undefined]);
+/** For close reading, one selected name is enough. When in doubt, it is selected. */
+const selectsAny = (code: Entry[], s: Side) => namesOf(s).some((n) => selectsName(code, s, n, 'include'));
+/** For skipping, every name must be selected. When in doubt, it isn't. */
+const selectsAll = (code: Entry[], s: Side) => namesOf(s).every((n) => selectsName(code, s, n, 'exclude'));
+
+/** Rates a unit by its complete diff. Both sides count for areas, so marked code stays marked when it moves. Safe code must be safe on both. */
+export function rate(map: FocusMap, diff: DiffLine[], before: Side | undefined, after: Side | undefined): Rating {
   const sides = [before, after].filter((s) => s !== undefined);
-  const areas = map.areas.flatMap((a, i) => (sides.some((s) => selects(a.code, s)) ? [i] : []));
-  if (!areas.length && sides.every((s) => selects(map.safe, s))) return { level: 'safe', areas, hits: [] };
+  const areas = map.areas.flatMap((a, i) => (sides.some((s) => selectsAny(a.code, s)) ? [i] : []));
+  if (!areas.length && sides.every((s) => selectsAll(map.safe, s))) return { level: 'safe', areas, hits: [] };
 
   const hits: PatternHit[] = [];
   const levels: Level[] = areas.map((i) => map.areas[i]!.level);
   for (const p of map.patterns) {
-    if (!sides.some((s) => selects(p.code, s))) continue;
-    const line = unit.lines.find((l) => l[0] === p.on && p.match.test(l[3]));
+    if (!sides.some((s) => selectsAny(p.code, s))) continue;
+    const line = diff.find((l) => l[0] === p.on && p.match.test(l[3]));
     if (!line) continue;
     hits.push({ name: p.name, check: p.check, line: line[2] || line[1] });
     levels.push(p.level);
   }
   const rating: Rating = { level: LEVELS.find((l) => levels.includes(l)) ?? 'skim', areas, hits };
-  if (areas.length && before && after && !areas.some((i) => selects(map.areas[i]!.code, after))) rating.behind = true;
+  if (areas.length && before && after && !areas.some((i) => selectsAny(map.areas[i]!.code, after))) rating.behind = true;
   if (areas.length && sides.some((s) => s.unparsed)) rating.unparsed = true;
   return rating;
 }

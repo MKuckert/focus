@@ -191,7 +191,8 @@ for (const ext of ['mts', 'cts']) LANGS[ext] = LANGS.ts!;
 for (const ext of ['js', 'jsx', 'mjs', 'cjs']) LANGS[ext] = LANGS.tsx!;
 
 const extension = (path: string) => path.slice(path.lastIndexOf('.') + 1).toLowerCase();
-export const isSource = (path: string) => extension(path) in LANGS;
+const langOf = (path: string): Lang | undefined => (Object.hasOwn(LANGS, extension(path)) ? LANGS[extension(path)] : undefined);
+export const isSource = (path: string) => langOf(path) !== undefined;
 
 const MAX_SIZE = 1_500_000;
 let ready: Promise<void> | undefined;
@@ -212,9 +213,9 @@ function load(name: string): Promise<Language> {
 const lastLine = (n: Node) => (n.endPosition.column === 0 && n.endPosition.row > n.startPosition.row ? n.endPosition.row : n.endPosition.row + 1);
 const firstLine = (n: Node) => n.startPosition.row + 1;
 
-/** Finds the declarations of a source file. undefined: no grammar for it, so the file is one unit. */
+/** Finds the declarations of a source file. undefined: no grammar for it or too large, so the file is one unit. */
 export async function parseSource(path: string, source: string): Promise<Parsed | undefined> {
-  const lang = LANGS[extension(path)];
+  const lang = langOf(path);
   if (!lang || source.length > MAX_SIZE) return undefined;
   await (ready ??= Parser.init());
   const parser = new Parser();

@@ -39,7 +39,7 @@ export function toMarkdown(r: Report, v: View, o: MarkdownOptions = {}): string 
 
   const body: string[] = [];
   const diff = mapDifference(r);
-  if (diff) body.push(`> This change edits the map. The ratings here use the target branch's map. With the new one, ${diff.up.length} would be read more closely and ${diff.down.length} less. The report can switch between both.`, '');
+  if (diff) body.push(`> This change ${r.views[1]!.missing ? 'deletes' : 'edits'} the map. The ratings here use the target branch's map. ${r.views[1]!.missing ? 'Without it' : 'With the new one'}, ${diff.up.length} would be read more closely and ${diff.down.length} less. The report can switch between both.`, '');
 
   const row = (i: number, indent = '') => {
     const u = r.units[i]!;

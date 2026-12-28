@@ -11,8 +11,12 @@ export interface ChangedFile {
   newMode: string;
   oldText: string;
   newText: string;
-  /** Not text on at least one side. */
-  binary: boolean;
+  /** Object ids, to tell versions of a binary apart. */
+  oldId: string;
+  newId: string;
+  /** Not text. The text of that side is empty then. */
+  oldBinary: boolean;
+  newBinary: boolean;
 }
 
 const SUBMODULE = '160000';
@@ -101,20 +105,20 @@ export class Git {
 
   changes(base: string, head: string): ChangedFile[] {
     const fields = this.run(['diff-tree', '-r', '-z', '-M', '--raw', '--no-abbrev', '--full-index', base, head]).split('\0');
-    const files: (ChangedFile & { oldId: string; newId: string })[] = [];
+    const files: ChangedFile[] = [];
     for (let i = 0; i + 1 < fields.length; ) {
       const [oldMode, newMode, oldId, newId, letter] = fields[i++]!.slice(1).split(' ') as [string, string, string, string, string];
       const oldPath = fields[i++]!;
       const newPath = /^[RC]/.test(letter) ? fields[i++]! : oldPath;
-      files.push({ status: letter[0] === 'A' ? 'added' : letter[0] === 'D' ? 'deleted' : 'changed', oldPath, newPath, oldMode, newMode, oldId, newId, oldText: '', newText: '', binary: false });
+      files.push({ status: letter[0] === 'A' ? 'added' : letter[0] === 'D' ? 'deleted' : 'changed', oldPath, newPath, oldMode, newMode, oldId, newId, oldText: '', newText: '', oldBinary: false, newBinary: false });
     }
     const blobs = this.blobs(files.flatMap((f) => [f.oldMode === SUBMODULE ? '' : f.oldId, f.newMode === SUBMODULE ? '' : f.newId]));
-    return files.map(({ oldId, newId, ...f }) => {
+    return files.map((f) => {
       const side = (id: string, mode: string) => (mode === SUBMODULE ? Buffer.from(`Submodule commit ${id}\n`) : (blobs.get(id) ?? Buffer.alloc(0)));
-      const a = side(oldId, f.oldMode);
-      const b = side(newId, f.newMode);
-      const binary = a.subarray(0, 8000).includes(0) || b.subarray(0, 8000).includes(0);
-      return { ...f, binary, oldText: binary ? '' : a.toString('utf8'), newText: binary ? '' : b.toString('utf8') };
+      const a = side(f.oldId, f.oldMode);
+      const b = side(f.newId, f.newMode);
+      const [oldBinary, newBinary] = [a, b].map((x) => x.subarray(0, 8000).includes(0)) as [boolean, boolean];
+      return { ...f, oldBinary, newBinary, oldText: oldBinary ? '' : a.toString('utf8'), newText: newBinary ? '' : b.toString('utf8') };
     });
   }
 

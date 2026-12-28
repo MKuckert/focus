@@ -97,8 +97,8 @@ function controls(): HTMLElement {
     const d = mapDifference(report)!;
     const change = [d.up.length && `${d.up.length} read more closely`, d.down.length && `${d.down.length} less closely`].filter(Boolean).join(', ');
     out.append(
-      h('div', { className: 'switch', role: 'group', 'aria-label': 'Map' }, button(report.views[0], report.hasMap ? 'Map of the target branch' : 'No map (target branch)'), button(other, 'New map of this change')),
-      h('span', { className: 'muted' }, change ? `The new map changes the ratings: ${change}.` : 'The new map rates everything the same.'),
+      h('div', { className: 'switch', role: 'group', 'aria-label': 'Map' }, button(report.views[0], report.hasMap ? 'Map of the target branch' : 'No map (target branch)'), button(other, other.missing ? 'No map (deleted by this change)' : 'New map of this change')),
+      h('span', { className: 'muted' }, change ? `${other.missing ? 'Without the map' : 'With the new map'}: ${change}.` : 'The new map rates everything the same.'),
     );
   }
   if (report.since) {

@@ -139,3 +139,23 @@ test('command line: reviews uncommitted and new files without touching the index
   assert.match(cli('check'), /is fine/);
   assert.equal(spawnSync('node', [resolve('dist/cli.js'), 'nope'], { cwd: g.dir }).status, 1);
 });
+
+test('command line: check does not pass on control characters from the map', () => {
+  const g = repo();
+  g.commit({ '.focus.json': JSON.stringify({ '\u001b[31m': 1, areas: [{ name: '\u001b[2J', check: 'c', code: ['\u001b]0;x'] }] }) });
+  const out = spawnSync('node', [resolve('dist/cli.js'), 'check'], { cwd: g.dir, encoding: 'utf8' });
+  assert.equal(out.status, 1);
+  assert.match(out.stdout, /matches nothing/);
+  assert.ok(!(out.stdout + out.stderr).includes('\u001b'));
+});
+
+test('github: updates its own comment, also with a personal token', async () => {
+  const c = change();
+  const comments = [{ id: 1, body: `${MARKER} by someone else`, user: { login: 'ann', type: 'User' } }, { id: 2, body: `${MARKER} mine`, user: { login: 'me', type: 'User' } }];
+  const server = await api((method, path) =>
+    path === '/user' ? { login: 'me' } : path.includes('/compare/') ? { merge_base_commit: { sha: c.base } } : path.endsWith('/reviews') ? [] : path.endsWith('/issues/4/comments') ? comments : method === 'PATCH' ? {} : undefined);
+  const event = join(c.work.dir, '.git', 'event.json');
+  writeFileSync(event, JSON.stringify({ pull_request: { number: 4, html_url: 'https://github.com/o/r/pull/4', user: { login: 'x', type: 'User' }, base: { sha: c.base }, head: { sha: c.head } } }));
+  await runGitHub({ git: c.work.git, env: { GITHUB_REPOSITORY: 'o/r', GITHUB_EVENT_PATH: event, GITHUB_API_URL: server.url, GITHUB_TOKEN: 't' }, log: () => {} });
+  assert.deepEqual(server.calls.filter((x) => x.method !== 'GET').map((x) => `${x.method} ${x.path}`), ['PATCH /repos/o/r/issues/comments/2']);
+});

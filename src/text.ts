@@ -6,11 +6,12 @@ const firstLine = (u: Report['units'][number]) => {
   return l ? l[2] || l[1] : 0;
 };
 
+/** File, symbol and area names can come from the change and must not control the terminal. */
+export const clean = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f]/g, '?');
+
 /** The report for a terminal. */
 export function toText(r: Report, v: View, color: boolean): string {
   const paint = (code: string, s: string) => (color ? `\x1b[${code}m${s}\x1b[0m` : s);
-  // File and symbol names come from the change and must not control the terminal.
-  const clean = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f]/g, '?');
   const tone = { critical: '1;31', high: '33', medium: '36', skim: '0', safe: '2' };
   const s = summarize(r, v);
   const close = s.close.flatMap((g) => g.units);
@@ -42,7 +43,7 @@ export function toText(r: Report, v: View, color: boolean): string {
   const notes = mapNotes(r);
   if (v.removedTests.length) notes.unshift(...v.removedTests.map((t) => `Test removed: ${t}`));
   const diff = mapDifference(r);
-  if (diff && v.id === 'base') notes.unshift(`This change edits the map. With its own map, ${diff.up.length} would be read more closely and ${diff.down.length} less. See --own-map.`);
+  if (diff && v.id === 'base') notes.unshift(`This change ${r.views[1]!.missing ? 'deletes the map. Without it' : 'edits the map. With its own map'}, ${diff.up.length} would be read more closely and ${diff.down.length} less. See --own-map.`);
   if (notes.length) out.push('', paint('1', 'NOTES'), ...notes.map((n) => `  ${clean(n)}`));
   return out.join('\n') + '\n';
 }
