@@ -2,6 +2,7 @@
   "name": "focus",
   "version": "0.1.0",
   "description": "Point code review at the changes that matter, by area and by symbol",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "engines": {
